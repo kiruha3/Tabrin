@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<title>Стенд заявки</title>
+<style>
+body{margin:0;background:#f0f3f5;color:#18242e;font:16px system-ui,sans-serif}
+main{max-width:660px;margin:60px auto;padding:32px;background:white;border-radius:20px}
+form,label{display:grid;gap:8px}form{gap:18px}input,select,button{padding:10px 12px;font:inherit;border:1px solid #bac7cd;border-radius:8px}
+button{cursor:pointer;background:#154f47;color:white}button[type=button].cancel{background:white;color:#18242e}
+dialog{border:none;border-radius:15px;padding:24px;width:340px}dialog::backdrop{background:#15222290}
+output{display:block;color:#175444;margin:16px 0;min-height:1.6em}
+</style>
+<main>
+    <h1>Заявка на консультацию</h1>
+    <output id="result" role="status"></output>
+    <form aria-label="Данные заявки">
+        <label>Имя<input id="name" name="name" required autocomplete="off"></label>
+        <label>Пароль для проверки маскировки<input type="password" name="sample-secret" autocomplete="off"></label>
+        <label>Тип заявки<select id="kind">
+            <option value="question">Вопрос</option>
+            <option value="consultation">Консультация</option>
+        </select></label>
+        <button>Открыть подтверждение</button>
+    </form>
+</main>
+<dialog aria-labelledby="dialog-title">
+    <h2 id="dialog-title">Подтверждение заявки</h2>
+    <p>Проверьте выбранный тип и сохраните заявку.</p>
+    <button id="save">Сохранить заявку</button>
+    <button class="cancel" id="cancel" type="button">Отмена</button>
+</dialog>
+<script>
+const form = document.querySelector('form');
+const dialog = document.querySelector('dialog');
+const result = document.getElementById('result');
+result.textContent = localStorage.getItem('saved-request') || '';
+form.addEventListener('submit', event => { event.preventDefault(); dialog.showModal(); });
+document.getElementById('cancel').onclick = () => dialog.close();
+document.getElementById('save').onclick = () => {
+    const name = document.getElementById('name').value.trim();
+    const kind = document.getElementById('kind').selectedOptions[0].label;
+    const message = `Заявка сохранена: ${name} · ${kind}`;
+    localStorage.setItem('saved-request', message);
+    result.textContent = message;
+    dialog.close();
+    form.reset();
+};
+</script>
+</html>

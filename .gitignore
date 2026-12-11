@@ -1,0 +1,17 @@
+/.tmp/
+/output/
+/browser-profile/
+/playwright-report/
+/test-results/
+.venv/
+venv/
+__pycache__/
+.pytest_cache/
+*.py[cod]
+*.log
+.env
+.env.*
+!.env.example
+Thumbs.db
+Desktop.ini
+.DS_Store

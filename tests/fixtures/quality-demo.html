@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="ru"><meta charset="utf-8"><title>Контроль качества Tabrin</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f1f5f8;color:#21323e;font:16px system-ui}main{max-width:740px;margin:40px auto;background:#fff;padding:24px;border-radius:12px}
+h1{font-size:25px}button,input{font:inherit;margin:8px;padding:8px 10px}output{display:block;color:#12654d}section{border-bottom:1px solid #d6e0e6;padding:10px 0}
+</style>
+<main>
+<h1>Проверка записи и повторного запуска</h1>
+<label><input id="toggle" type="checkbox">Показывать архив</label>
+<button id="finish" type="button">Завершить проверку</button>
+<button id="async" type="button" aria-expanded="false">Показать раздел</button>
+<span id="rerender-host"><button type="button" aria-expanded="false">Пересоздать вкладку</button></span>
+<div role="treeitem" aria-label="Папка QA"><button id="branch" type="button" aria-expanded="false">Стрелка</button></div>
+<section id="cards" aria-label="Карточки QA"></section>
+<output id="result" role="status"></output>
+<button id="repeat" type="button">Добавить такой же статус</button>
+<output>Проверено</output><output id="repeat-status" hidden>Проверено</output>
+<section aria-label="Управление тестовой фикстурой">
+    <button id="break-checkbox" type="button">Отключить изменение флажка</button>
+    <button id="break-result" type="button">Подставить старый итог</button>
+    <button id="private-redirect" type="button">Включить тестовый переход</button>
+    <button id="duplicate" type="button">Дублировать карточку 45</button>
+    <button id="reset" type="button">Сбросить тестовые сбои</button>
+</section>
+<label>Тестовый пароль<input type="password"></label>
+</main>
+<script>
+const byId=id=>document.getElementById(id);
+if(localStorage.stale)byId('result').textContent='Проверка завершена';
+byId('toggle').onclick=event=>{if(localStorage.checkbox)event.preventDefault();};
+byId('finish').onclick=()=>{
+    if(localStorage.privateRedirect){
+        history.replaceState(null,'','#/local?access_token=synthetic-redirect-token');
+        return;
+    }
+    if(!localStorage.stale)byId('result').textContent='Проверка завершена';
+};
+byId('private-redirect').onclick=()=>{localStorage.privateRedirect='1';};
+byId('repeat').onclick=()=>{if(!localStorage.duplicate)byId('repeat-status').hidden=false;};
+byId('break-checkbox').onclick=()=>{localStorage.checkbox='1';};
+byId('break-result').onclick=()=>{localStorage.stale='1';};
+byId('async').onclick=()=>setTimeout(()=>byId('async').setAttribute('aria-expanded','true'),260);
+const host = byId('rerender-host');
+host.querySelector('button').onclick=()=>{
+    if(localStorage.checkbox)return;
+    host.replaceChildren();
+    setTimeout(()=>{
+        const replacement = document.createElement('button');
+        replacement.type='button';
+        replacement.textContent='Пересоздать вкладку';
+        replacement.setAttribute('aria-expanded','true');
+        host.append(replacement);
+    },260);
+};
+byId('branch').onclick=()=>byId('branch').setAttribute('aria-expanded','true');
+const cards = byId('cards');
+const number = i => String(i).padStart(2,'0');
+function addCard(i){
+    const card = document.createElement('section');
+    card.innerHTML = '<h2>Карточка ' + number(i) + '</h2><button type="button">Открыть</button>';
+    card.querySelector('button').onclick=()=>byId('result').textContent='Открыта карточка '+number(i);
+    cards.append(card);
+}
+if(location.search.includes('grid')){
+    for(let i=1;i<=50;i++)addCard(i);
+    if(localStorage.duplicate)addCard(45);
+}
+byId('duplicate').onclick=()=>{localStorage.duplicate='1';};
+byId('reset').onclick=()=>{delete localStorage.checkbox;delete localStorage.stale;delete localStorage.duplicate;delete localStorage.privateRedirect;};
+</script>

@@ -1,0 +1,786 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tabrin · Браузер агента</title>
+<style>
+:root{color-scheme:light;--text:#172b2c;--muted:#526963;--line:#dce7e1;--green:#14614f}
+*{box-sizing:border-box}[hidden]{display:none!important}body{margin:0;background:#f4f7f4;color:var(--text);font:15px/1.5 system-ui,sans-serif}
+main{width:100%;padding:14px 18px 22px}header{display:flex;justify-content:space-between;align-items:flex-start;gap:14px}
+h1{font-size:clamp(22px,3vw,30px);line-height:1.15;letter-spacing:-.04em;margin:0}p{color:var(--muted)}a{color:var(--green)}
+.panel{background:white;border:1px solid var(--line);border-radius:13px;padding:14px 18px;overflow:auto}table{border-collapse:collapse;width:100%;min-width:470px}
+th,td{text-align:left;padding:9px 7px;border-bottom:1px solid var(--line);white-space:nowrap}th{font-size:12px;color:var(--muted)}
+td:nth-child(3){white-space:normal}tbody tr:last-child td{border-bottom:0}.mono{font:13px ui-monospace,monospace;font-variant-numeric:tabular-nums}
+.ok{color:var(--green)}.running{color:#785000}.error{color:#8a3525}.empty{margin:10px 0}
+.browser-bar .control{display:flex;align-items:center;justify-content:space-between;gap:12px;margin:0}.control p{margin:0}
+.browser-bar .control button{font:inherit;font-weight:650;color:white;background:var(--green);border:0;border-radius:8px;padding:8px 12px;cursor:pointer}
+.control button:disabled{opacity:.55;cursor:default}
+.browser-bar,.session-bar,.toolbar{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.session-bar{margin:10px 0 8px;align-items:end;flex-wrap:nowrap;min-width:0;border-bottom:1px solid var(--line)}
+.tabs{display:flex;gap:4px;overflow:auto;min-width:0;flex:0 1 auto}
+.session-bar button{flex:none}.tabs a{flex:0 0 auto;white-space:nowrap;max-width:16rem;overflow:hidden;text-overflow:ellipsis;text-decoration:none;padding:7px 12px;
+border-radius:8px 8px 0 0;color:var(--muted);font-weight:620}
+.tabs a:hover,.tabs a[aria-current=page]{background:#e5f1eb;color:var(--green)}
+.tabs a[aria-current=page]{box-shadow:inset 0 -2px var(--green)}
+.toolbar label{font-size:13px;font-weight:650}
+.header-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.header-actions button{font:inherit;border:1px solid var(--line);border-radius:8px;color:var(--green);background:white;padding:5px 8px;cursor:pointer}
+.browser-bar{display:grid;grid-template-columns:minmax(0,1fr) max-content;gap:8px;margin:0 0 12px}
+.address-row{display:flex;gap:6px;min-width:0}.address-row input{min-width:0;flex:1}
+.browser-bar button,.browser-bar input,.session-bar button,.session-bar select,.workspace input,.workspace button,.workspace select{
+font:inherit;border:1px solid var(--line);border-radius:8px;padding:7px 9px;background:white;color:var(--text)}
+.browser-bar button,.session-bar button,.workspace button{font-weight:620;cursor:pointer}
+.browser-bar button:disabled,.workspace button:disabled{opacity:.48;cursor:default}
+.header-actions button:disabled{opacity:.55;cursor:default}
+.copy-status{position:fixed;top:14px;right:18px;z-index:4;margin:0;padding:7px 10px;background:#e5f1eb;
+color:var(--green);border:1px solid var(--line);border-radius:8px;pointer-events:none}
+.sidebar{display:grid;gap:10px;min-width:0}.layout.wide{grid-template-columns:minmax(0,1fr)}.sidebar .panel{padding:10px 12px}.workspace h2{font-size:17px;margin:0 0 10px}
+.workspace .toolbar + .toolbar{margin-top:8px}.workspace .case-picker{display:grid;grid-template-columns:minmax(0,1fr)}
+.case-picker select{width:100%}.case-picker button{justify-self:start}
+.workspace :is(input,select){min-width:0;max-width:100%;flex:1}
+.workspace ol{padding-left:22px}.viewport-actions details[open]{flex-basis:100%}.workspace summary{cursor:pointer}.workspace details{margin-top:10px}
+.case-state{margin:8px 0;font-size:13px;overflow-wrap:anywhere}.case-state dt{font-weight:650}.case-state dd{margin:0 0 6px}
+.notice-error{color:#8a3525}.viewport-actions details{font-size:13px}.viewport-actions details div{display:flex;gap:6px;flex-wrap:wrap;margin-top:6px}
+.layout{display:grid;grid-template-columns:minmax(0,1fr) clamp(248px,19vw,286px);gap:12px;align-items:start}
+.preview-toolbar{display:flex;flex-wrap:wrap;justify-content:space-between;gap:8px;align-items:center;margin-bottom:10px}
+.viewport-actions{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.viewport-actions input{font:inherit;width:72px;border:1px solid var(--line);border-radius:8px;padding:5px 6px}
+.viewport-actions button[aria-pressed=true]{background:#e5f4ed;border-color:#76a992}
+.grip{position:absolute;right:0;bottom:0;z-index:3;touch-action:none;width:24px;height:24px;
+border:1px solid var(--line);border-radius:6px 0 0 0;background:#fff;color:var(--green);cursor:nwse-resize}
+.preview-toolbar button{font:inherit;color:var(--green);background:white;border:1px solid var(--line);border-radius:8px;padding:5px 9px;cursor:pointer}
+.preview-toolbar button:disabled{opacity:.5;cursor:default}
+.screen{position:relative;width:100%;margin:0;background:#edf3ee;overflow:hidden;border:1px solid var(--line);border-radius:8px;line-height:0;outline-offset:3px}
+.screen.portrait-frame{margin-inline:auto}
+.screen img{display:block;width:100%;height:auto;user-select:none;-webkit-user-drag:none}
+.screen.manual{cursor:crosshair}.screen.waiting{cursor:wait}.screen[hidden]{display:none}
+.pointer{position:absolute;pointer-events:none;z-index:2;transform:translate(-85%,4px) rotate(-35deg);border:2px solid #14614f;border-radius:12px;background:#e9fff4;color:#14614f;font:bold 20px/24px system-ui;padding:0 6px}
+.preview-note{margin:8px 0 0}.journal{max-height:48vh}.journal table{min-width:0;table-layout:fixed}
+.journal th,.journal td{white-space:normal;overflow-wrap:anywhere;padding:7px 5px}
+.journal th:nth-child(2){width:66px}.journal th:last-child{width:59px}
+.journal td:last-child{white-space:nowrap}
+
+:is(#session-dialog,#connection-dialog){width:min(380px,calc(100% - 24px));border:1px solid var(--line);border-radius:14px;
+padding:20px;background:#fff;color:var(--text);box-shadow:0 12px 40px #172b2c26}
+:is(#session-dialog,#connection-dialog)::backdrop{background:#172b2c66}
+:is(#session-dialog,#connection-dialog) h2{font-size:20px;margin:0 0 12px}
+#session-dialog label{display:grid;gap:6px}
+#session-dialog input,:is(#session-dialog,#connection-dialog) button{font:inherit;border:1px solid var(--line);border-radius:8px;
+padding:7px 10px;background:white;color:var(--text)}
+:is(#session-dialog,#connection-dialog) .dialog-actions{display:flex;justify-content:flex-end;gap:8px;margin-top:14px}
+#session-dialog #session-submit{background:var(--green);color:white;cursor:pointer}
+#session-dialog :disabled{opacity:.55}
+#connection-dialog{width:min(560px,calc(100% - 24px))}
+#connection-dialog p{margin:0 0 10px}
+#connection-text{display:block;width:100%;height:min(38vh,300px);resize:vertical;border:1px solid var(--line);
+border-radius:8px;padding:8px;font:12px/1.5 ui-monospace,monospace;color:var(--text);background:#f4f7f4}
+@media(max-width:560px){header{flex-direction:column;gap:5px}}
+@media(max-width:850px){.layout{grid-template-columns:1fr}.browser-bar{grid-template-columns:1fr}.journal{max-height:50vh}main{padding:20px 12px}}
+</style>
+<main>
+    <header><h1>Tabrin</h1><div class="header-actions">
+    <a id="console-link" href="/console">DOM и команды</a>
+    <button id="copy-connection" type="button" disabled>Скопировать подключение</button>
+    <span id="connection-status" class="copy-status" role="status" hidden></span>
+    <button id="toggle-sidebar" type="button" aria-controls="sidebar" aria-expanded="true">Свернуть панель</button>
+    </div></header>
+        <div class="session-bar">
+            <nav id="session-tabs" class="tabs" aria-label="Браузерные сессии"><a href="/" aria-current="page">Основная</a></nav>
+            <button type="button" id="new-session">Новый агент</button>
+            <button type="button" id="close-session" aria-label="Закрыть сессию" title="Закрыть сессию" hidden>×</button>
+        </div>
+    <div class="browser-bar">
+        <form class="address-row" id="address-form">
+            <input id="address" type="text" inputmode="url" aria-label="Адрес сайта" placeholder="Адрес сайта" spellcheck="false">
+            <button type="submit" id="go">Перейти</button>
+        </form>
+        <div id="control" class="control" hidden>
+            <p id="owner" role="status"></p>
+            <button id="handoff" type="button">Взять управление</button>
+        </div>
+    </div>
+    <div id="layout" class="layout">
+    <section class="panel" aria-label="Превью страницы">
+        <div class="preview-toolbar">
+            <button id="preview-toggle" type="button">Включить превью</button>
+            <span id="viewport" class="mono"></span>
+            <div class="viewport-actions" aria-label="Размер области просмотра">
+                <button id="landscape" type="button" aria-label="16:9" aria-pressed="false" disabled>16:9</button>
+                <button id="portrait" type="button" aria-label="9:16" aria-pressed="false" disabled>9:16</button>
+                <button id="fit" type="button" disabled>Подогнать под окно</button>
+                <details><summary>Размер вручную</summary><div>
+                <input id="custom-width" type="number" min="320" max="1920" value="1100" aria-label="Ширина" disabled>
+                <input id="custom-height" type="number" min="240" max="1200" value="820" aria-label="Высота" disabled>
+                <button id="apply-size" type="button" disabled>Применить размер</button>
+                </div></details>
+            </div>
+        </div>
+        <div id="screen" class="screen" tabindex="0" aria-label="Управляемая страница" hidden>
+            <img id="frame" alt="Живое превью страницы" draggable="false"><span id="pointer" class="pointer" aria-hidden="true" hidden>➤</span><button class="grip" id="grip" type="button" aria-label="Потяните за угол, чтобы изменить размер" hidden>↘</button>
+        </div>
+        <p id="preview-note" class="preview-note" role="status">Превью выключено.</p>
+    </section>
+    <aside id="sidebar" class="sidebar">
+    <section class="panel workspace" aria-label="Сессии и тест-кейсы">
+        <h2>Тест-кейсы</h2>
+        <div class="toolbar">
+            <button type="button" id="record">Начать запись</button>
+            <button type="button" id="cancel-record" hidden>Отменить запись</button>
+            <input id="case-name" maxlength="100" placeholder="Название тест-кейса" aria-label="Название тест-кейса">
+            <button type="button" id="save-case" disabled>Сохранить как тест-кейс</button>
+        </div>
+        <p id="record-status" class="status" role="status" hidden></p>
+        <div class="toolbar case-picker">
+            <select id="cases" aria-label="Тест-кейс"><option value="">Выберите кейс</option></select>
+            <button type="button" id="run-case" disabled>Запустить кейс</button>
+        </div>
+        <p id="case-notice" role="status" hidden></p>
+        <details id="case-result" hidden open>
+            <summary id="case-summary"></summary><ol id="case-steps"></ol>
+            <a id="case-screenshot" hidden target="_blank" rel="noopener">Снимок сбоя</a>
+        </details>
+    </section>
+    <section class="panel journal" aria-label="Журнал действий">
+        <p id="status" role="status">Подключаюсь к журналу…</p>
+        <p id="empty" class="empty">Пока нет команд.</p>
+        <table id="table" hidden aria-label="Последние команды"><thead><tr><th>Команда</th><th>Итог</th><th>Время</th></tr></thead><tbody id="events"></tbody></table>
+    </section>
+    </aside>
+    </div>
+</main>
+<dialog id="session-dialog" aria-labelledby="session-dialog-title">
+    <form id="session-form">
+        <h2 id="session-dialog-title">Новый агент</h2>
+        <label id="session-name-label">Название вкладки<input id="session-name" maxlength="100" required></label>
+        <p id="session-error" class="notice-error" role="alert" hidden></p>
+        <div class="dialog-actions">
+            <button type="button" id="session-cancel">Отмена</button>
+            <button type="submit" id="session-submit">Создать</button>
+        </div>
+    </form>
+</dialog>
+<dialog id="connection-dialog" aria-labelledby="connection-title">
+    <h2 id="connection-title">Подключение агента</h2>
+    <p>Скопируйте выделенный текст и передайте его агенту.</p>
+    <textarea id="connection-text" aria-label="Текст подключения" readonly></textarea>
+    <form method="dialog" class="dialog-actions"><button>Закрыть</button></form>
+</dialog>
+<script>
+const byId = id => document.getElementById(id);
+const session = new URLSearchParams(location.search).get('session') || 'main';
+const sessionTabs = byId('session-tabs'), casesSelect = byId('cases'), address = byId('address');
+const sessionQuery = id => id === 'main' ? '' : '?session=' + encodeURIComponent(id);
+let recording = null;
+let cases = [];
+let statusTimer;
+let busy = false;
+if (session && session !== 'main') byId('console-link').href = '/console?session=' + encodeURIComponent(session);
+function apiFetch(path, options) {
+    const url = new URL(path, location.origin);
+    if (session && session !== 'main') url.searchParams.set('session', session);
+    return fetch(url, options);
+}
+function showNotice(message, error = false) {
+    const field = byId('case-notice');
+    field.hidden = !message;
+    field.textContent = message;
+    field.classList.toggle('notice-error',error);
+}
+
+async function request(path, data) {
+    const response = await apiFetch(path, data ? {method:'POST',headers:{'Content-Type':'application/json'},
+        body:JSON.stringify(data)} : {});
+    const result = await response.json();
+    if (!response.ok) throw new Error(result.detail || 'Команда недоступна.');
+    return {data:result};
+}
+
+async function run(operation) {
+    if (busy) return;
+    busy = true;
+    const buttons = [...document.querySelectorAll('.workspace button:enabled,.session-bar button:enabled')];
+    buttons.forEach(button => button.disabled = true);
+    try { await operation(); }
+    catch (error) { showNotice(error.message, true); }
+    finally {
+        buttons.forEach(button => button.disabled = false);
+        busy = false;
+        renderCaseControls();
+    }
+}
+
+const operations = {observe:'Получить DOM', navigate:'Перейти на страницу', click:'Нажать',
+    fill:'Ввести текст', select:'Выбрать', press:'Нажать клавишу', scroll:'Прокрутить',
+    reveal:'Прокрутить к элементу', screenshot:'Сделать скриншот', article:'Прочитать статью', replay:'Прогнать тест-кейс'};
+const statuses = {running:'Выполняется', ok:'Готово', error:'Ошибка', cancelled:'Отменено'};
+const errors = {target_changed:'Цель изменилась', target_blocked:'Цель недоступна', blocked:'Цель перекрыта',
+    offscreen:'Цель вне экрана', stale_snapshot:'Снимок устарел', origin_not_allowed:'Адрес недоступен',
+    navigation_failed:'Страница не открылась', unknown_element:'ID не найден', missing_value:'Нет значения',
+    missing_key:'Нет клавиши', action_failed:'Команда не завершилась', expectation_failed:'Ожидание не выполнено', case_failed:'Прогон остановлен', article_ambiguous:'Несколько областей статьи',
+    article_unavailable:'Статья недоступна', snapshot_unavailable:'Команда выполнена, снимок недоступен'};
+const time = new Intl.DateTimeFormat('ru', {hour:'2-digit', minute:'2-digit', second:'2-digit'});
+let revision;
+let timer;
+let pending = false;
+let owner = 'agent';
+let enabled = false;
+let frame = null;
+let latestId = 0;
+let drawing = false;
+let sending = false;
+let previewTimer;
+let pointerTimer;
+let markerAt;
+let viewport;
+let drag;
+const grip = byId('grip');
+const widthInput = byId('custom-width');
+const heightInput = byId('custom-height');
+const screen = byId('screen');
+const frameImage = byId('frame');
+const previewNote = byId('preview-note');
+
+function renderControl(control) {
+    byId('control').hidden = false;
+    owner = control.owner;
+    const human = owner === 'human';
+    byId('owner').textContent = human ? 'Ручное управление' : 'Управляет агент';
+    byId('go').disabled = human;
+    byId('handoff').textContent = human ? 'Вернуть агенту' : 'Взять управление';
+    screen.classList.toggle('manual', human);
+    updateResizeControls();
+}
+
+byId('handoff').onclick = async () => {
+    const button = byId('handoff');
+    button.disabled = true;
+    try {
+        const response = await apiFetch('/api/control', {method:'POST', headers:{'Content-Type':'application/json'},
+            body:JSON.stringify({owner:owner === 'human' ? 'agent' : 'human',embedded:true}), signal:AbortSignal.timeout(15000)});
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error?.message || data.detail || 'Не удалось передать управление.');
+        renderControl(data);
+        frame = null;
+        if (owner === 'human' && !enabled) togglePreview();
+    } catch (error) {
+        byId('owner').textContent = error.message;
+    } finally {
+        button.disabled = false;
+    }
+};
+
+function showPointer(pointer) {
+    if (!pointer || pointer.at === markerAt) return;
+    markerAt = pointer.at;
+    const remaining = 900 - (Date.now() - pointer.at);
+    if (remaining <= 0) return;
+    const marker = byId('pointer');
+    marker.style.left = `${pointer.x * 100}%`;
+    marker.style.top = `${pointer.y * 100}%`;
+    marker.hidden = false;
+    clearTimeout(pointerTimer);
+    pointerTimer = setTimeout(() => marker.hidden = true, remaining);
+}
+
+async function pollPreview() {
+    clearTimeout(previewTimer);
+    if (!enabled || document.hidden || drawing) return;
+    drawing = true;
+    try {
+        const response = await apiFetch(`/api/preview?after=${latestId}`, {cache:'no-store',signal:AbortSignal.timeout(3000)});
+        if (!response.ok) throw new Error('Превью недоступно.');
+        const data = await response.json();
+        if (!enabled) return;
+        if (!drag) renderViewport(data.viewport);
+        if (data.frame && !sending) {
+            const source = `data:image/jpeg;base64,${data.frame.image}`;
+            const loaded = new Image();
+            loaded.src = source;
+            await loaded.decode();
+            if (!enabled || sending) return;
+            frame = data.frame;
+            if (document.activeElement !== address && frame.url) address.value = frame.url;
+            latestId = frame.id;
+            frameImage.src = source;
+            screen.hidden = false;
+            updateResizeControls();
+            previewNote.textContent = owner === 'human' ? 'Кликайте и прокручивайте внутри превью.' : 'Только просмотр. Для кликов возьмите управление.';
+        }
+        showPointer(data.pointer);
+    } catch (error) {
+        frame = null;
+        latestId = 0;
+        previewNote.textContent = error.message;
+    } finally {
+        drawing = false;
+        if (enabled && !document.hidden) previewTimer = setTimeout(pollPreview, 180);
+    }
+}
+
+function togglePreview() {
+    enabled = !enabled;
+    byId('preview-toggle').textContent = enabled ? 'Выключить превью' : 'Включить превью';
+    updateResizeControls();
+    screen.hidden = true;
+    frame = null;
+    latestId = 0;
+    byId('pointer').hidden = true;
+    previewNote.textContent = enabled ? 'Получаю первый кадр…' : 'Превью выключено.';
+    pollPreview();
+}
+
+async function sendPreview(path, data) {
+    if (sending || owner !== 'human') return;
+    sending = true;
+    screen.classList.add('waiting');
+    frame = null;
+    if (path === '/api/preview/viewport') byId('pointer').hidden = true;
+    try {
+        const response = await apiFetch(path, {method:'POST',headers:{'Content-Type':'application/json'},
+            body:JSON.stringify(data),signal:AbortSignal.timeout(7000)});
+        const result = await response.json();
+        if (!response.ok) throw new Error(result.error?.message || 'Команда недоступна.');
+        if (path === '/api/preview/viewport') renderViewport(result);
+        previewNote.textContent = 'Обновляю кадр…';
+    } catch (error) {
+        previewNote.textContent = error.message;
+    } finally {
+        sending = false;
+        screen.classList.remove('waiting');
+        pollPreview();
+    }
+}
+
+function point(event) {
+    const rect = frameImage.getBoundingClientRect();
+    const x = (event.clientX - rect.left) / rect.width;
+    const y = (event.clientY - rect.top) / rect.height;
+    return x >= 0 && y >= 0 && x < 1 && y < 1 ? {x,y} : null;
+}
+
+function manual(action, data = {}) {
+    if (frame) sendPreview('/api/preview/input', {action,frame_id:frame.id,...data});
+}
+
+function updateResizeControls() {
+    const allowed = owner === 'human' && enabled;
+    for (const id of ['fit','landscape','portrait','custom-width','custom-height','apply-size']) {
+        byId(id).disabled = !allowed;
+    }
+    grip.hidden = !allowed || screen.hidden;
+}
+
+function scalePreview() {
+    if (!viewport?.height) return;
+    const top = screen.getBoundingClientRect().top + window.scrollY;
+    screen.style.maxWidth = Math.round(Math.max(260, window.innerHeight - top - 48) *
+        viewport.width / viewport.height) + 'px';
+}
+
+function renderViewport(size) {
+    if (!size?.width || !size.height) return;
+    if (size.width !== viewport?.width || size.height !== viewport?.height) {
+        widthInput.value = size.width;
+        heightInput.value = size.height;
+    }
+    viewport = size;
+    screen.classList.toggle('portrait-frame',size.height > size.width);
+    byId('viewport').textContent = size.width + ' × ' + size.height + ' CSS px';
+    byId('landscape').setAttribute('aria-pressed', size.width * 9 === size.height * 16);
+    byId('portrait').setAttribute('aria-pressed', size.width * 16 === size.height * 9);
+    scalePreview();
+}
+
+function resizeTo(width, height) {
+    sendPreview('/api/preview/viewport', {width:Math.max(320,Math.min(1920,Math.round(width))),
+        height:Math.max(240,Math.min(1200,Math.round(height)))});
+}
+
+byId('preview-toggle').onclick = togglePreview;
+byId('landscape').onclick = () => resizeTo(1280,720);
+byId('portrait').onclick = () => resizeTo(540,960);
+byId('fit').onclick = () => resizeTo(screen.parentElement.getBoundingClientRect().width - 38, window.innerHeight - 195);
+byId('apply-size').onclick = () => {
+    if (widthInput.reportValidity() && heightInput.reportValidity() && widthInput.value && heightInput.value) {
+        resizeTo(widthInput.valueAsNumber, heightInput.valueAsNumber);
+    }
+};
+window.addEventListener('resize', scalePreview);
+document.querySelector('.viewport-actions details').addEventListener('toggle', scalePreview);
+grip.addEventListener('click', event => event.stopPropagation());
+grip.addEventListener('pointerdown', event => {
+    if (!viewport || owner !== 'human' || sending) return;
+    grip.setPointerCapture(event.pointerId);
+    drag = {x:event.clientX,y:event.clientY,width:viewport.width,height:viewport.height,
+        scale:viewport.width / frameImage.getBoundingClientRect().width};
+});
+grip.addEventListener('pointermove', event => {
+    if (!drag) return;
+    const width = Math.max(320,Math.min(1920,Math.round(drag.width + (event.clientX-drag.x)*drag.scale)));
+    const height = Math.max(240,Math.min(1200,Math.round(drag.height + (event.clientY-drag.y)*drag.scale)));
+    widthInput.value = width;
+    heightInput.value = height;
+    byId('viewport').textContent = width + ' × ' + height + ' CSS px';
+});
+grip.addEventListener('pointerup', () => {
+    if (!drag) return;
+    drag = null;
+    resizeTo(widthInput.valueAsNumber,heightInput.valueAsNumber);
+});
+grip.addEventListener('pointercancel', () => {drag = null; renderViewport(viewport);});
+screen.onclick = event => {
+    if (owner !== 'human') return;
+    const position = point(event);
+    if (position) {
+        screen.focus({preventScroll:true});
+        manual('click', position);
+    }
+};
+screen.addEventListener('wheel', event => {
+    if (owner !== 'human') return;
+    const position = point(event);
+    if (!position) return;
+    event.preventDefault();
+    const multiplier = event.deltaMode === 1 ? 18 : event.deltaMode === 2 ? 600 : 1;
+    manual('scroll', {...position,pixels:Math.max(-1200,Math.min(1200,Math.round(event.deltaY * multiplier)))});
+}, {passive:false});
+screen.addEventListener('keydown', event => {
+    if (owner !== 'human') return;
+    const keys = ['Enter','Tab','Escape','Backspace','Delete','ArrowUp','ArrowDown','ArrowLeft','ArrowRight','Home','End','PageUp','PageDown'];
+    if (keys.includes(event.key)) {
+        event.preventDefault();
+        manual('press', {key:event.shiftKey && event.key === 'Tab' ? 'Shift+Tab' : event.key});
+    } else if (event.key.length === 1 && !event.ctrlKey && !event.metaKey && !event.altKey) {
+        event.preventDefault();
+        manual('text', {value:event.key});
+    }
+});
+screen.addEventListener('paste', event => {
+    if (owner !== 'human') return;
+    event.preventDefault();
+    manual('text', {value:event.clipboardData.getData('text/plain').slice(0,4000)});
+});
+document.addEventListener('visibilitychange', pollPreview);
+
+function render(events) {
+    const body = byId('events');
+    body.replaceChildren(...events.slice().reverse().map(event => {
+        const row = document.createElement('tr');
+        const result = errors[event.error] || statuses[event.status];
+        const target = event.element ? ` · ${event.element}` : '';
+        const cells = [operations[event.operation] + target,
+            result, event.duration_ms == null ? '—' : event.duration_ms + ' мс'];
+        cells.forEach(value => row.insertCell().textContent = value);
+        row.cells[0].title = time.format(event.at) + (event.snapshot_id ? ' · снимок ' + event.snapshot_id : '');
+        row.cells[1].className = event.status;
+        row.cells[2].className = 'mono';
+        return row;
+    }));
+    byId('empty').hidden = events.length > 0;
+    byId('table').hidden = events.length === 0;
+}
+
+async function poll() {
+    clearTimeout(timer);
+    if (pending || document.hidden) return;
+    pending = true;
+    try {
+        const query = revision == null ? '' : `?revision=${revision}`;
+        const response = await apiFetch('/api/trace' + query, {cache:'no-store', signal:AbortSignal.timeout(3000)});
+        if (!response.ok) throw new Error('Журнал недоступен');
+        if (response.status !== 204) {
+            const data = await response.json();
+            revision = data.revision;
+            render(data.events);
+            renderControl(data.control);
+            if (document.activeElement !== address && data.page_url) address.value = data.page_url;
+        }
+        byId('status').textContent = 'Прямой эфир · последние 120 команд';
+    } catch {
+        byId('status').textContent = 'Связь потеряна. Повторяю подключение…';
+    } finally {
+        pending = false;
+        if (!document.hidden) timer = setTimeout(poll, 750);
+    }
+}
+
+function renderCaseControls() {
+    byId('record').disabled = !!recording;
+    byId('record').hidden = !!recording;
+    byId('cancel-record').hidden = !recording;
+    byId('case-name').hidden = !recording;
+    byId('save-case').hidden = !recording;
+    byId('save-case').disabled = !recording || !recording.steps || !!recording.error;
+    const selected = cases.find(item => item.id === casesSelect.value);
+    byId('run-case').disabled = !!recording || !selected || !!selected.unavailable;
+    const status = byId('record-status');
+    status.hidden = !recording;
+    status.textContent = recording?.error || (recording ? 'Запись · шагов: ' + recording.steps : '');
+}
+
+function describeCaseState(state) {
+    if (!state) return 'Состояние недоступно';
+    const labels = [];
+    const flags = state.target_state;
+    const descriptions = {checked:['Флажок выключен','Флажок включён','Флажок в смешанном состоянии'],
+        expanded:['Список свёрнут','Список раскрыт'],selected:['Пункт не выбран','Пункт выбран']};
+    if (flags === null) labels.push('Элемент недоступен');
+    if (flags) for (const [key,value] of Object.entries(flags)) {
+        if (descriptions[key]) labels.push(descriptions[key][value === 'mixed' ? 2 : Number(value === true || value === 'true')]);
+    }
+    if (state.dialog) labels.push('Диалог «' + state.dialog + '»');
+    labels.push(...(state.messages || []));
+    if (labels.length) return labels.join(' · ');
+    try {
+        const url = new URL(state.url);
+        return (url.origin === location.origin ? '' : url.host) + url.pathname + url.search + url.hash;
+    } catch { return state.url || 'Состояние недоступно'; }
+}
+
+function caseDetails(run, savedCase) {
+    const panel = byId('case-result');
+    panel.hidden = !savedCase;
+    if (!savedCase) return;
+    const checked = run?.steps.some(item => item.verified !== false);
+    byId('case-summary').textContent = savedCase.unavailable || (run
+        ? (run.ok ? (checked ? 'Прогон пройден' : 'Команды выполнены, эффект не проверен') : 'Прогон остановлен')
+        : 'Сохранено шагов: ' + savedCase.steps.length);
+    const list = byId('case-steps');
+    list.replaceChildren(...savedCase.steps.map((step, index) => {
+        const element = document.createElement('li');
+        const target = step.target;
+        const result = run?.steps.find(item => item.index === index + 1);
+        element.textContent = [({click:'Нажать',fill:'Ввести',select:'Выбрать',navigate:'Перейти',
+            press:'Клавиша',scroll:'Прокрутить',reveal:'Показать'})[step.action],
+            target?.name || step.key || '', result?.ok ? (result.verified === false ? '— команда выполнена' : '— проверка пройдена') :
+                result ? '— ' + result.reason : ''].join(' ').trim();
+        if (result && !result.ok && result.before) {
+            const details = document.createElement('details');
+            const title = document.createElement('summary');
+            title.textContent = 'До, после и ожидание';
+            const states = document.createElement('dl');
+            states.className = 'case-state';
+            for (const [label,state] of [['До клика',result.before],['После клика',result.after],['Ожидалось',step.after]]) {
+                const term = document.createElement('dt'), description = document.createElement('dd');
+                term.textContent = label;
+                description.textContent = describeCaseState(state);
+                states.append(term, description);
+            }
+            details.append(title, states);
+            element.append(details);
+        }
+        return element;
+    }));
+    const screenshot = byId('case-screenshot');
+    screenshot.hidden = !run?.screenshot;
+    if (run?.screenshot) screenshot.href = run.screenshot;
+}
+
+async function readRecording() {
+    const {data} = await request('/api/cases/record');
+    recording = data.recording;
+}
+
+async function loadCases(selected = casesSelect.value) {
+    const {data} = await request('/api/cases');
+    recording = data.recording;
+    cases = data.cases;
+    casesSelect.replaceChildren(new Option('Выберите кейс', ''), ...cases.map(item => new Option(item.name, item.id)));
+    casesSelect.value = selected;
+    if (casesSelect.selectedIndex < 0) casesSelect.value = '';
+    showCase();
+}
+
+function showCase() {
+    const selected = cases.find(item => item.id === casesSelect.value);
+    caseDetails(selected?.last_run, selected);
+    renderCaseControls();
+}
+
+function pollRecording() {
+    clearTimeout(statusTimer);
+    if (!recording) return;
+    statusTimer = setTimeout(async () => {
+        if (!busy && !document.hidden) {
+            try { await readRecording(); renderCaseControls(); }
+            catch { showNotice('Статус записи недоступен.', true); }
+        }
+        pollRecording();
+    }, 1000);
+}
+
+
+const sessionDialog = byId('session-dialog');
+const sessionName = byId('session-name');
+const sessionSubmit = byId('session-submit');
+let closingSession = false;
+
+function openSessionDialog(closing = false) {
+    closingSession = closing;
+    byId('session-dialog-title').textContent = closing ? 'Закрыть вкладку?' : 'Новый агент';
+    byId('session-name-label').hidden = closing;
+    sessionName.required = !closing;
+    sessionName.value = closing ? '' : 'Агент ' + (sessionTabs.children.length + 1);
+    sessionSubmit.textContent = closing ? 'Закрыть вкладку' : 'Создать';
+    byId('session-error').hidden = true;
+    sessionDialog.showModal();
+    if (!closing) sessionName.select();
+}
+
+byId('new-session').onclick = () => openSessionDialog();
+byId('close-session').onclick = () => openSessionDialog(true);
+byId('session-cancel').onclick = () => sessionDialog.close();
+sessionDialog.addEventListener('cancel', event => { if (sessionSubmit.disabled) event.preventDefault(); });
+byId('session-form').onsubmit = async event => {
+    event.preventDefault();
+    if (sessionSubmit.disabled) return;
+    const name = sessionName.value.trim();
+    if (!closingSession && !name) { sessionName.focus(); return; }
+    sessionSubmit.disabled = byId('session-cancel').disabled = true;
+    sessionSubmit.textContent = closingSession ? 'Закрываю…' : 'Создаю…';
+    try {
+        if (closingSession) {
+            const response = await apiFetch('/api/sessions/' + encodeURIComponent(session), {method:'DELETE'});
+            if (!response.ok) throw new Error('Вкладку не удалось закрыть.');
+            location.href = '/';
+        } else {
+            const {data} = await request('/api/sessions', {name});
+            location.href = '/' + sessionQuery(data.id);
+        }
+    } catch (error) {
+        const status = byId('session-error');
+        status.textContent = error.message;
+        status.hidden = false;
+    } finally {
+        sessionSubmit.disabled = byId('session-cancel').disabled = false;
+        sessionSubmit.textContent = closingSession ? 'Закрыть вкладку' : 'Создать';
+    }
+};
+casesSelect.onchange = showCase;
+byId('record').onclick = () => run(async () => {
+    const {data} = await request('/api/cases/record', {});
+    recording = data.recording;
+    pollRecording();
+    showNotice('Запись началась.');
+});
+byId('cancel-record').onclick = () => run(async () => {
+    await request('/api/cases/cancel', {});
+    recording = null;
+    pollRecording();
+    showNotice('Запись отменена.');
+});
+byId('save-case').onclick = () => run(async () => {
+    const input = byId('case-name');
+    if (!input.value.trim()) { input.focus(); throw new Error('Укажите название тест-кейса.'); }
+    const {data} = await request('/api/cases/save', {name:input.value});
+    input.value = '';
+    await loadCases(data.id);
+    pollRecording();
+    showNotice('Тест-кейс сохранён.');
+});
+byId('run-case').onclick = () => run(async () => {
+    const id = casesSelect.value;
+    showNotice('Выполняю тест-кейс…');
+    const {data} = await request('/api/cases/' + encodeURIComponent(id) + '/run', {});
+    await loadCases(id);
+    caseDetails(data, cases.find(item => item.id === id));
+    showNotice('');
+});
+
+
+byId('address-form').onsubmit = event => {
+    event.preventDefault();
+    let url = address.value.trim();
+    if (!url) return;
+    if (!/^https?:/i.test(url)) url = 'https://' + url;
+    run(async () => {
+        const {data} = await request('/api/act', {action:'navigate',url});
+        showNotice(data.ok ? '' : data.error.message,!data.ok);
+        poll();
+    });
+};
+
+const copyConnection = byId('copy-connection');
+let activeSessionName;
+let copyTimer;
+
+function connectionText() {
+    const endpoint = path => location.origin + path + '?session=' + encodeURIComponent(session);
+    return [
+        'Tabrin — ' + activeSessionName.replace(/\s+/g,' '),
+        'Сессия: ' + session,
+        '',
+        'GET ' + endpoint('/api/observe') + ' — получить свежий DOM.',
+        'POST ' + endpoint('/api/act') + ' — выполнить действие. Для клика передай action="click", snapshot_id и element из свежего DOM.',
+        'GET ' + endpoint('/api/cases') + ' — список тест-кейсов.',
+        'POST ' + endpoint('/api/cases/{case_id}/run') + ' — прогнать тест-кейс с телом {}.',
+        'GET ' + endpoint('/api/trace') + ' — журнал действий.',
+        '',
+        'Проверяй результат каждого действия. При неоднозначной или перекрытой цели обнови DOM, прежде чем выбирать снова.',
+        'Документация API: ' + location.origin + '/docs'
+    ].join('\n');
+}
+
+copyConnection.onclick = async () => {
+    const text = connectionText();
+    try {
+        await navigator.clipboard.writeText(text);
+    } catch {
+        const field = byId('connection-text');
+        field.value = text;
+        byId('connection-dialog').showModal();
+        field.select();
+        field.scrollTop = 0;
+        return;
+    }
+    const status = byId('connection-status');
+    status.textContent = 'Подключение скопировано.';
+    status.hidden = false;
+    clearTimeout(copyTimer);
+    copyTimer = setTimeout(() => { status.hidden = true; }, 2500);
+};
+
+async function startWorkspace() {
+    try {
+        const {data} = await request('/api/sessions');
+        sessionTabs.replaceChildren(...data.map(item => {
+            const tab = document.createElement('a');
+            tab.textContent = item.name;
+            tab.href = '/' + sessionQuery(item.id);
+            tab.title = item.name;
+            if (item.id === session) tab.setAttribute('aria-current','page');
+            return tab;
+        }));
+        byId('close-session').hidden = session === 'main';
+        const active = data.find(item => item.id === session);
+        if (!active) { location.href = '/'; return; }
+        activeSessionName = active.name;
+        const activeTab = sessionTabs.querySelector('[aria-current=page]');
+        activeTab.scrollIntoView({block:'nearest',inline:'nearest'});
+        copyConnection.disabled = false;
+        await loadCases();
+        pollRecording();
+    } catch (error) {
+        showNotice(error.message, true);
+    }
+}
+startWorkspace();
+
+document.addEventListener('visibilitychange', poll);
+poll();
+togglePreview();
+function showSidebar(visible) {
+    byId('sidebar').hidden = !visible;
+    byId('layout').classList.toggle('wide',!visible);
+    byId('toggle-sidebar').setAttribute('aria-expanded',visible);
+    byId('toggle-sidebar').textContent = visible ? 'Свернуть панель' : 'Показать панель';
+    scalePreview();
+}
+showSidebar(sessionStorage.getItem('sidebar') !== 'hidden');
+byId('toggle-sidebar').onclick = () => {
+    const visible = byId('sidebar').hidden;
+    sessionStorage.setItem('sidebar', visible ? 'visible' : 'hidden');
+    showSidebar(visible);
+};
+</script>
+</html>

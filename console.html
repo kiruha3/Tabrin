@@ -1,0 +1,215 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tabrin · Браузер агента</title>
+<style>
+:root{color-scheme:light;--text:#172b2c;--muted:#526963;--line:#dce7e1;--green:#14614f;--bg:#f4f7f4}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:15px/1.5 system-ui,sans-serif}
+main{max-width:1180px;margin:auto;padding:28px 30px 45px}header{display:flex;align-items:end;justify-content:space-between;gap:14px;margin-bottom:22px}
+h1{font-size:clamp(25px,4vw,36px);line-height:1.15;letter-spacing:-.04em;margin:0}h2{font-size:18px;margin:0 0 12px}
+header p{margin:5px 0 0;color:var(--muted)}a{color:var(--green)}button,input,textarea,select{font:inherit}
+button,input,textarea,select{border-radius:8px;border:1px solid #b9cbc1;padding:8px 11px}
+button{background:white;color:var(--green);font-weight:620;cursor:pointer}button:disabled{opacity:.5;cursor:default}
+button.primary{background:var(--green);border-color:var(--green);color:white}button:hover:enabled{filter:brightness(.93)}
+.toolbar{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:12px}.toolbar input{flex:1;min-width:180px}
+.workspace{margin:0 0 14px}.workspace .toolbar:last-child{margin:0}.workspace select{min-width:0;max-width:100%;background:white;color:var(--text)}.workspace label{align-self:center}.workspace details{margin:8px 0 0}.workspace > :last-child{margin-bottom:0}.status{display:flex;flex-wrap:wrap;gap:12px;align-items:baseline;color:var(--muted);margin:0 0 12px;min-height:1.5em}
+.metrics{font-family:ui-monospace,monospace;font-size:12px}.notice{padding:10px 14px;border:1px solid #bae2ce;border-radius:8px;background:#e6f5eb;color:#18503d;margin:0 0 12px;overflow-wrap:anywhere}
+.notice.error{border-color:#e4b7aa;background:#fff0eb;color:#8a3525}.columns{display:grid;grid-template-columns:1.06fr 1fr;gap:14px;align-items:start}
+section{min-width:0;background:white;border:1px solid var(--line);border-radius:13px;padding:16px}
+table{width:100%;border-collapse:collapse;font-size:14px}th,td{text-align:left;padding:7px 5px;border-bottom:1px solid var(--line);overflow-wrap:anywhere}
+th{color:var(--muted);font-size:12px;font-weight:650}td:first-child,code{font:13px ui-monospace,monospace}td:nth-child(2){color:var(--muted)}td:last-child{white-space:nowrap}td button{padding:3px 8px}
+pre,textarea{font:12px/1.5 ui-monospace,monospace}pre{max-height:286px;overflow:auto;background:#102625;color:#d9f3e7;padding:12px;margin:8px 0 12px;border-radius:8px;white-space:pre-wrap;overflow-wrap:anywhere}
+textarea{width:100%;height:100px;resize:vertical}figcaption,label{color:var(--muted)}figure{margin:14px 0 0}figure img{display:block;width:100%;border:1px solid var(--line);border-radius:8px}
+@media(max-width:820px){.columns{grid-template-columns:1fr}main{padding:22px 14px}header{align-items:flex-start;flex-direction:column}}
+</style>
+<main>
+    <header><div><h1>Tabrin</h1><p>DOM-снимок и действия по ID</p></div><div><a id="trace-link" href="/trace" target="_blank" rel="noopener">Ход работы</a> · <a href="/docs">Описание API</a></div></header>
+    <form class="toolbar" id="search">
+        <input id="query" aria-label="Поиск по названию или роли" placeholder="Поиск по названию или роли">
+        <button class="primary">Получить DOM</button>
+        <button type="button" id="reopen">Открыть стенд заново</button>
+        <button type="button" id="article-button">Прочитать статью</button>
+        <button type="button" id="image-button">Скриншот</button>
+    </form>
+    <p class="status" role="status"><strong id="page-title"></strong><span id="metrics" class="metrics"></span></p>
+    <div id="notice" class="notice" role="status" hidden></div>
+    <div class="columns">
+        <section><h2 id="elements-title">Элементы страницы</h2>
+            <table><thead><tr><th>ID</th><th>Роль</th><th>Элемент</th><th>Действие</th></tr></thead><tbody id="targets"></tbody></table>
+            <p id="visible-range"></p>
+            <button type="button" id="more" hidden>Следующие элементы</button>
+        </section>
+        <section><h2>Снимок для агента</h2><pre id="payload" aria-label="JSON снимка"></pre>
+            <div id="article-view" hidden>
+                <h2 id="article-title"></h2>
+                <p id="article-status" class="metrics" role="status"></p>
+                <pre id="article-text" aria-label="Текст статьи"></pre>
+                <button type="button" id="article-next" hidden>Следующая часть</button>
+            </div>
+            <label for="command">Команда JSON</label><textarea id="command" spellcheck="false"></textarea>
+            <button class="primary" id="send" type="button">Выполнить команду</button>
+        </section>
+    </div>
+    <figure id="preview" hidden><figcaption>Скриншот управляемой страницы</figcaption><img id="image" alt="Скриншот управляемой страницы"></figure>
+</main>
+<script>
+const byId = id => document.getElementById(id);
+const query = byId('query');
+const command = byId('command');
+const session = new URLSearchParams(location.search).get('session') || 'main';
+const sessionQuery = id => id === 'main' ? '' : '?session=' + encodeURIComponent(id);
+byId('trace-link').href = '/' + sessionQuery(session);
+
+function apiFetch(path, options) {
+    const url = new URL(path, location.origin);
+    if (session !== 'main') url.searchParams.set('session', session);
+    return fetch(url, options);
+}
+let state;
+let busy = false;
+let offset = 0;
+let previewUrl;
+let articleOffset = null;
+
+function showNotice(message, error = false) {
+    const notice = byId('notice');
+    notice.hidden = !message;
+    notice.textContent = message;
+    notice.classList.toggle('error', error);
+}
+
+async function request(path, data) {
+    const started = performance.now();
+    const response = await apiFetch(path, data ? {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(data)} : {});
+    const raw = await response.text();
+    if (!response.ok) throw new Error(`HTTP ${response.status}: ${raw.slice(0, 180)}`);
+    return {data:JSON.parse(raw), bytes:new TextEncoder().encode(raw).length, ms:Math.round(performance.now()-started)};
+}
+
+function render(snapshot, stats) {
+    state = snapshot;
+    articleOffset = null;
+    byId('article-view').hidden = true;
+    byId('article-text').textContent = '';
+    byId('page-title').textContent = snapshot.title;
+    byId('metrics').textContent = `#${snapshot.snapshot_id} · ${stats.bytes} Б · ${stats.ms} мс${stats.operation ? ` (${stats.operation})` : ''}`;
+    byId('elements-title').textContent = snapshot.dialog || 'Элементы страницы';
+    byId('visible-range').textContent = `Показано ${snapshot.elements.length} из ${snapshot.total}`;
+    byId('more').hidden = snapshot.next_offset === null;
+    byId('payload').textContent = JSON.stringify(snapshot, null, 2);
+    byId('targets').replaceChildren(...snapshot.elements.map(element => {
+        const row = document.createElement('tr');
+        for (const value of [element.id, element.role, element.name || 'Без названия']) {
+            const cell = row.insertCell();
+            cell.textContent = value;
+        }
+        const cell = row.insertCell();
+        const reveal = !element.actionable && ['offscreen','blocked'].includes(element.state);
+        if (!element.actionable && !reveal) {
+            cell.textContent = {blocked:'Перекрыт',disabled:'Отключён',offscreen:'Вне экрана'}[element.state] || element.state;
+            return row;
+        }
+        const button = document.createElement('button');
+        const action = reveal ? 'reveal' : element.options ? 'select' : ['textbox','searchbox','spinbutton'].includes(element.role) ? 'fill' : 'click';
+        const toggle = action === 'click' && element.kind === 'tree_toggle';
+        button.textContent = toggle ? (element.expanded ? 'Свернуть' : 'Раскрыть') :
+            {click:'Нажать',fill:'Ввести',select:'Выбрать',reveal:'Прокрутить к'}[action];
+        button.setAttribute('aria-label', toggle ? element.name : `${button.textContent} ${element.name}`);
+        button.disabled = action === 'fill' && !!element.readonly;
+        button.onclick = () => {
+            const body = {action,snapshot_id:snapshot.snapshot_id,element:element.id};
+            if (action === 'fill') {
+                const value = window.prompt(element.name);
+                if (value === null) return;
+                body.value = value;
+            } else if (action === 'select') {
+                const hint = element.options.filter(option => !option.disabled).map(option => `${option.value} — ${option.name}`).join('\n');
+                const value = window.prompt(`Значение поля «${element.name}»\n${hint}`);
+                if (value === null) return;
+                body.value = value;
+            }
+            submit(body);
+        };
+        cell.append(button);
+        return row;
+    }));
+}
+
+async function run(operation) {
+    if (busy) return;
+    busy = true;
+    const buttons = [...document.querySelectorAll('button:enabled')];
+    buttons.forEach(button => button.disabled = true);
+    try { await operation(); }
+    catch (error) { showNotice(error.message, true); }
+    finally {
+        buttons.forEach(button => button.disabled = false);
+        busy = false;
+    }
+}
+
+function observe(start = 0) {
+    return run(async () => {
+        offset = start;
+        const stats = await request(`/api/observe?${new URLSearchParams({query:query.value,offset})}`);
+        render(stats.data, {...stats,operation:'наблюдение'});
+        showNotice(stats.data.messages.join(' · '));
+    });
+}
+
+function submit(body) {
+    return run(async () => {
+        const stats = await request('/api/act', body);
+        const result = stats.data;
+        command.value = JSON.stringify({...body, ...(body.action === 'fill' ? {value:'[введено]'} : {})}, null, 2);
+        if (result.snapshot) {
+            offset = 0;
+            query.value = '';
+            render(result.snapshot, {...stats,operation:'действие + снимок'});
+        }
+        showNotice(!result.ok ? result.error.message : result.snapshot_error || result.snapshot?.messages.join(' · ') || 'Действие выполнено.', !result.ok);
+    });
+}
+
+function readArticle(offset = 0) {
+    if (!state || offset === null) return;
+    return run(async () => {
+        const stats = await request(`/api/article?${new URLSearchParams({snapshot_id:state.snapshot_id,offset})}`);
+        const result = stats.data;
+        if (!result.ok) {
+            showNotice(result.error.message, true);
+            return;
+        }
+        showNotice('');
+        byId('article-title').textContent = result.title || 'Статья';
+        const text = byId('article-text');
+        text.textContent = offset ? text.textContent + result.text : result.text;
+        articleOffset = result.next_offset;
+        const shown = articleOffset ?? result.total_chars;
+        byId('article-status').textContent = `${shown} из ${result.total_chars} знаков · ${stats.ms} мс`;
+        byId('article-next').hidden = articleOffset === null;
+        byId('article-view').hidden = false;
+    });
+}
+
+byId('search').onsubmit = event => {event.preventDefault(); observe();};
+byId('more').onclick = () => observe(state.next_offset);
+byId('send').onclick = () => {
+    try { submit(JSON.parse(command.value)); }
+    catch { showNotice('Проверьте JSON команды.', true); }
+};
+byId('reopen').onclick = () => submit({action:'navigate',url:location.origin + '/demo'});
+byId('article-button').onclick = () => readArticle();
+byId('article-next').onclick = () => readArticle(articleOffset);
+byId('image-button').onclick = () => run(async () => {
+    const response = await apiFetch('/api/screenshot');
+    if (!response.ok) throw new Error('Скриншот недоступен.');
+    if (previewUrl) URL.revokeObjectURL(previewUrl);
+    previewUrl = URL.createObjectURL(await response.blob());
+    byId('image').src = previewUrl;
+    byId('preview').hidden = false;
+});
+observe();
+</script>
+</html>
