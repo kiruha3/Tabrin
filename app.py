@@ -13,8 +13,10 @@ from uuid import uuid4
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, JSONResponse, Response
 from playwright.async_api import Error as BrowserError, async_playwright
+from playwright.async_api import TimeoutError as BrowserTimeout
 from pydantic import BaseModel, ConfigDict, Field
 from cases import TARGET_ACTIONS, CaseStore, case_urls, new_messages, page_state, sensitive_url, state_key, target_key, target_state
+from files import FILE_ID, downloads_in, file_path, register_upload, save_download
 from preview import PagePreview
 
 
@@ -25,7 +27,7 @@ POINTER_SCRIPT = (ROOT / 'pointer.js').read_text(encoding='utf-8')
 PORT = int(os.getenv('AGENT_BROWSER_PORT', '8091'))
 BASE_URL = f'http://127.0.0.1:{PORT}'
 SNAPSHOT_IDS = count(int(time() * 1000) * 1000)
-BROWSER_OPTIONS = dict(viewport={'width': 1100, 'height': 820}, accept_downloads=False, service_workers='block')
+BROWSER_OPTIONS = dict(viewport={'width': 1100, 'height': 820}, accept_downloads=True, service_workers='block')
 
 
 def origin(url):
@@ -46,14 +48,16 @@ class Point(BaseModel):
 
 class Action(BaseModel):
     model_config = ConfigDict(extra='forbid')
-    action: Literal['navigate', 'click', 'fill', 'select', 'press', 'scroll', 'reveal']
+    action: Literal['navigate', 'back', 'click', 'fill', 'select', 'press', 'scroll', 'reveal', 'upload']
     snapshot_id: int | None = Field(default=None, ge=1)
     element: str | None = Field(default=None, pattern=r'^e[1-9][0-9]{0,2}$')
     url: str | None = Field(default=None, max_length=2048)
     value: str | None = Field(default=None, max_length=8000)
+    file_id: str | None = Field(default=None, pattern=FILE_ID)
     key: Literal['Enter', 'Escape', 'Tab', 'Shift+Tab', 'ArrowDown', 'ArrowUp', 'ArrowLeft', 'ArrowRight', 'Space'] | None = None
     pixels: int = Field(default=500, ge=-1500, le=1500)
     point: Point | None = None
+    shift: bool | None = None
 
 
 class ActionError(Exception):
@@ -68,6 +72,12 @@ class Name(BaseModel):
     name: str = Field(min_length=1, max_length=100)
 
 
+class RecordingName(BaseModel):
+    model_config = ConfigDict(extra='forbid', str_strip_whitespace=True)
+
+    name: str | None = Field(default=None, min_length=1, max_length=100)
+
+
 class Control(BaseModel):
     model_config = ConfigDict(extra='forbid')
     owner: Literal['agent', 'human']
@@ -80,15 +90,22 @@ class Viewport(BaseModel):
     height: int = Field(ge=240, le=1200)
 
 
+class FramePoint(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    x: float = Field(ge=0, lt=1, allow_inf_nan=False)
+    y: float = Field(ge=0, lt=1, allow_inf_nan=False)
+
+
 class PreviewInput(BaseModel):
     model_config = ConfigDict(extra='forbid')
-    action: Literal['click', 'scroll', 'text', 'press']
+    action: Literal['click', 'drag', 'scroll', 'text', 'press']
     frame_id: int = Field(ge=1)
     x: float = Field(default=0, ge=0, lt=1, allow_inf_nan=False)
     y: float = Field(default=0, ge=0, lt=1, allow_inf_nan=False)
     pixels: int = Field(default=0, ge=-1200, le=1200)
     value: str = Field(default='', max_length=4000)
     key: str = Field(default='', max_length=24)
+    end: FramePoint | None = None
 
 
 TARGET_ERRORS = {
@@ -107,7 +124,8 @@ ARTICLE_ERRORS = {
 
 
 TRACE_ERRORS = {*TARGET_ERRORS, *ARTICLE_ERRORS, 'origin_not_allowed', 'navigation_failed',
-                'unknown_element', 'missing_value', 'missing_key', 'action_failed', 'human_control'}
+                'unknown_element', 'missing_value', 'missing_key', 'action_failed', 'human_control',
+                'file_unavailable', 'history_empty'}
 
 HUMAN_CONTROL = {'ok': False, 'error': {'code': 'human_control', 'message': 'Браузер под ручным управлением. Верните управление агенту.'}}
 BROWSER_CLOSED = {'ok': False, 'error': {'code': 'browser_closed', 'message': 'Окно Chromium закрыто. Перезапустите прототип с параметром -Visible.'}}
@@ -152,6 +170,12 @@ def trace_result(event, result):
 class AgentBrowser:
     def __init__(self, page, allowed_origins, headed=False):
         self.page = page
+        self.context = page.context
+        self.tabs = {}
+        self.pending_tab = None
+        self.chooser = None
+        self.files_root = None
+        self.download_tasks = set()
         self.allowed_origins = allowed_origins
         self.headed = headed
         self.control_owner = 'agent'
@@ -164,9 +188,122 @@ class AgentBrowser:
         self.preview = None
         self.snapshot = None
         self.recording = None
+        self.running_case = None
         self.name = 'Основная'
         self.session_id = 'main'
         self.activity = Activity()
+
+    def watch_tab(self, page, opener=None):
+        tab_id = uuid4().hex[:12]
+        self.tabs[tab_id] = page
+        ready = False
+
+        def loaded(frame=None):
+            nonlocal ready
+            if frame is not None and frame != page.main_frame:
+                return
+            if page == self.page and self.preview is not None:
+                self.preview.invalidate()
+                self.chooser = None
+            if opener is not None and not page.is_closed() and self.allows(page.url):
+                if opener == self.page and not ready:
+                    self.pending_tab = page
+                ready = True
+            elif opener is not None and page.url != 'about:blank':
+                asyncio.create_task(page.close())
+            self.activity.revision += 1
+
+        def closed():
+            self.tabs.pop(tab_id, None)
+            self.activity.revision += 1
+
+        page.on('filechooser', lambda chooser: self.capture_chooser(page, chooser))
+        page.on('download', lambda download: self.capture_download(page, download))
+        page.on('popup', lambda child: self.watch_tab(child, page))
+        page.on('framenavigated', loaded)
+        page.on('close', closed)
+        loaded()
+
+    def capture_chooser(self, page, chooser):
+        if page == self.page and self.allows(page.url):
+            self.chooser = chooser
+            self.activity.revision += 1
+
+    @property
+    def downloads(self):
+        return self.files_root / 'downloads' / self.session_id
+
+    def capture_download(self, page, download):
+        if self.files_root is None or not self.allows(page.url):
+            return
+        task = asyncio.create_task(self.finish_download(download))
+        self.download_tasks.add(task)
+        task.add_done_callback(self.download_tasks.discard)
+
+    async def finish_download(self, download):
+        try:
+            await save_download(download, self.downloads)
+        except (BrowserError, OSError):
+            pass
+        finally:
+            try:
+                await download.delete()
+            except BrowserError:
+                pass
+            self.activity.revision += 1
+
+    def allows(self, url):
+        return origin(url) in self.allowed_origins and (
+            origin(url) != origin(BASE_URL) or urlsplit(url).path == '/demo'
+        )
+
+    def tab_list(self):
+        return [{'id': tab_id, 'url': '' if page.url == 'about:blank' or sensitive_url(page.url) else page.url,
+                 'active': page == self.page}
+                for tab_id, page in self.tabs.items()
+                if not page.is_closed() and (page == self.page or self.allows(page.url))]
+
+    def active_tab_id(self):
+        return next((tab_id for tab_id, page in self.tabs.items() if page == self.page), None)
+
+    async def select_page(self, page):
+        if self.page == page:
+            return
+        await self.invalidate_snapshot()
+        self.snapshot = None
+        self.chooser = None
+        if self.preview is not None:
+            await self.preview.set_page(page)
+        self.page = page
+        self.viewport_revision += 1
+        self.activity.revision += 1
+
+    async def sync_tabs(self):
+        pending, self.pending_tab = self.pending_tab, None
+        if pending and not pending.is_closed() and self.allows(pending.url):
+            await self.select_page(pending)
+        elif self.page.is_closed():
+            remaining = self.tab_list()
+            if remaining:
+                await self.select_page(self.tabs[remaining[-1]['id']])
+
+    async def manage_tab(self, tab_id, close):
+        await self.sync_tabs()
+        page = self.tabs.get(tab_id)
+        if page is None or tab_id not in {tab['id'] for tab in self.tab_list()}:
+            raise HTTPException(404, 'Вкладка не найдена.')
+        if self.recording is not None:
+            raise HTTPException(409, 'Перед переключением вкладки завершите запись.')
+        if close:
+            if len(self.tab_list()) == 1:
+                raise HTTPException(409, 'Оставьте хотя бы одну вкладку.')
+            await page.close()
+            await self.sync_tabs()
+        else:
+            await self.select_page(page)
+            if self.headed:
+                await page.bring_to_front()
+        return self.tab_list()
 
     async def set_control(self, owner, embedded=False):
         if owner == 'human' and not embedded:
@@ -199,6 +336,7 @@ class AgentBrowser:
         return {**size, 'revision': self.viewport_revision}
 
     async def manual_input(self, request):
+        await self.sync_tabs()
         if self.control_owner != 'human':
             raise ActionError('agent_control', 'Сначала возьмите управление.')
         frame = self.preview.latest if self.preview else None
@@ -212,11 +350,22 @@ class AgentBrowser:
             'ArrowLeft', 'ArrowRight', 'Home', 'End', 'PageUp', 'PageDown', 'Control+a',
         }:
             raise ActionError('unsupported_key', 'Клавиша недоступна в превью.')
+        if request.action == 'drag' and request.end is None:
+            raise ActionError('missing_endpoint', 'Укажите конечную точку перетаскивания.')
         point = {key: getattr(request, key) * size[dimension] for key, dimension in (('x', 'width'), ('y', 'height'))}
         self.preview.invalidate()
         if request.action == 'click':
             await self.page.mouse.click(point['x'], point['y'])
             self.preview.mark(point)
+        elif request.action == 'drag':
+            end = {'x': request.end.x * size['width'], 'y': request.end.y * size['height']}
+            await self.page.mouse.move(point['x'], point['y'])
+            await self.page.mouse.down()
+            try:
+                await self.page.mouse.move(end['x'], end['y'], steps=8)
+            finally:
+                await self.page.mouse.up()
+            self.preview.mark(end)
         elif request.action == 'scroll':
             await self.page.mouse.move(point['x'], point['y'])
             await self.page.mouse.wheel(0, request.pixels)
@@ -227,20 +376,34 @@ class AgentBrowser:
 
     async def close(self):
         if self.targets is not None:
-            await self.targets.dispose()
-            self.targets = None
+            handles, self.targets = self.targets, None
+            try:
+                await handles.dispose()
+            except BrowserError:
+                if not self.page.is_closed():
+                    raise
 
     async def observe(self, query='', offset=0, limit=40, target=None):
         started = perf_counter()
+        await self.sync_tabs()
         if self.page.url == 'about:blank':
             await self.navigate(BASE_URL + '/demo')
         await self.close()
-        bundle = await self.page.evaluate_handle(DOM_SCRIPT, {'query': query, 'offset': offset, 'limit': limit, 'target': target})
-        try:
-            state = await bundle.evaluate('result => result.snapshot')
-            self.targets = await bundle.get_property('targets')
-        finally:
-            await bundle.dispose()
+        for attempt in range(3):
+            try:
+                bundle = await self.page.evaluate_handle(
+                    DOM_SCRIPT, {'query': query, 'offset': offset, 'limit': limit, 'target': target})
+                try:
+                    state = await bundle.evaluate('result => result.snapshot')
+                    self.targets = await bundle.get_property('targets')
+                finally:
+                    await bundle.dispose()
+                break
+            except BrowserError as error:
+                if attempt == 2 or 'Execution context was destroyed' not in str(error):
+                    raise
+                await self.page.wait_for_load_state('domcontentloaded', timeout=1500)
+                await self.sync_tabs()
         self.snapshot_id = next(SNAPSHOT_IDS)
         self.snapshot_url = state['url']
         self.element_count = len(state['elements'])
@@ -262,6 +425,10 @@ class AgentBrowser:
         if before is None:
             return None
         step = action.model_dump(exclude={'snapshot_id', 'element', 'point'}, exclude_none=True)
+        if action.action != 'upload':
+            step.pop('file_id', None)
+        if action.action != 'click' or not action.shift:
+            step.pop('shift', None)
         for key in ('pixels', 'key', 'value', 'url'):
             if key not in {'scroll': {'pixels'}, 'press': {'key'}, 'fill': {'value'},
                            'select': {'value'}, 'navigate': {'url'}}.get(action.action, set()):
@@ -282,28 +449,42 @@ class AgentBrowser:
             state = target_state(item)
             if action.action == 'click' and state:
                 step['before']['target_state'] = state
-        if action.action == 'press' and action.key != 'Escape':
-            return None
+        if action.action == 'press':
+            focused = before['focused']
+            if focused is not None and (
+                not any(focused.get(field) for field in ('name', 'test_id', 'node', 'row'))
+                or (await self.target_observation(focused, limit=0))['total'] != 1
+            ):
+                if action.key != 'Escape':
+                    return None
+            else:
+                step['before']['focused'] = focused
         return step
 
     async def recording_effect(self, step, result):
         before = step['before']
-        snapshot = result['snapshot']
-        for attempt in range(4):
+        snapshot = result.get('snapshot') or await self.observe()
+        route_change = step['action'] == 'back' or step['action'] == 'click' and step.get('target', {}).get('role') == 'link'
+        attempts = 26 if route_change else 7
+        for attempt in range(attempts):
             if sensitive_url(snapshot['url']):
                 return None
             after = page_state(snapshot)
             after['messages'] = new_messages(before, after)
+            if 'focused' in before and snapshot['focused'] != {}:
+                after['focused'] = snapshot['focused']
             if 'target_state' in before and before['url'] == after['url']:
                 state = await self.case_target_state(step['target'])
                 if state is not None:
                     after['target_state'] = state
-            if (step['action'] not in {'click', 'press'} or after['url'] != before['url'] or
+            if (step['action'] not in {'back', 'click', 'press', 'upload'} or after['url'] != before['url'] or
                 after['dialog'] != before['dialog'] or after['messages'] or
-                ('target_state' in after and after['target_state'] != before.get('target_state')) or attempt == 3):
+                ('focused' in after and after['focused'] != before['focused']) or
+                ('target_state' in after and after['target_state'] != before.get('target_state')) or attempt == attempts - 1):
                 result['snapshot'] = snapshot
+                result.pop('snapshot_error', None)
                 return after
-            await asyncio.sleep(.15)
+            await asyncio.sleep(.2)
             snapshot = await self.observe()
 
     async def act_and_record(self, action):
@@ -319,7 +500,7 @@ class AgentBrowser:
         result = await self.act(action)
         if not result['ok']:
             recording['error'] = 'Шаг завершился ошибкой. Начните запись заново.'
-        elif step is None or 'snapshot' not in result or len(recording['steps']) >= 200:
+        elif step is None or len(recording['steps']) >= 200:
             recording['error'] = 'Шаг нельзя надёжно записать. Начните новую запись.'
         else:
             try:
@@ -349,14 +530,29 @@ class AgentBrowser:
         return {'ok': False, 'error': {'code': error, 'message': ARTICLE_ERRORS[error]}}
 
     async def navigate(self, url):
-        if not url or origin(url) not in self.allowed_origins:
+        if not url or not self.allows(url):
             raise ActionError('origin_not_allowed', 'Укажите URL из разрешённых для этой сессии сайтов.')
-        if origin(url) == origin(BASE_URL) and urlsplit(url).path != '/demo':
-            raise ActionError('origin_not_allowed', 'На адресе прототипа можно открывать только /demo.')
         try:
-            await self.page.goto(url, wait_until='domcontentloaded', timeout=10000)
+            self.chooser = None
+            await self.page.goto(url, wait_until='commit', timeout=10000)
+            await self.wait_for_document()
         except BrowserError as exc:
             raise ActionError('navigation_failed', 'Переход не завершился. Проверьте адрес и доступность страницы.') from exc
+
+    async def wait_for_document(self):
+        try:
+            await self.page.wait_for_load_state('domcontentloaded', timeout=3000)
+        except BrowserTimeout:
+            if self.page.is_closed() or not self.allows(self.page.url):
+                raise
+
+    async def go_back(self):
+        before = self.page.url
+        self.chooser = None
+        response = await self.page.go_back(wait_until='commit', timeout=10000)
+        if response is None and self.page.url == before:
+            raise ActionError('history_empty', 'Нет предыдущей страницы.')
+        await self.wait_for_document()
 
     async def use_target(self, action):
         index = int(action.element[1:]) - 1 if action.element else -1
@@ -372,15 +568,17 @@ class AgentBrowser:
                 await target.evaluate('element => element.scrollIntoView({block:"center",inline:"nearest",behavior:"instant"})')
                 await self.page.evaluate('() => new Promise(resolve => requestAnimationFrame(() => resolve()))')
             elif action.action == 'click':
-                await self.click_target_point(target, index, point)
+                await self.click_target_point(target, index, point, shift=action.shift)
             elif action.action == 'fill':
                 await target.as_element().fill(action.value, timeout=1500)
             elif action.action == 'select':
                 await target.as_element().select_option(value=action.value, timeout=1500)
+            elif action.action == 'upload':
+                await self.upload_to_target(action.file_id, target, index)
         finally:
             await target.dispose()
 
-    async def click_target_point(self, target, index, point):
+    async def click_target_point(self, target, index, point, shift=False):
         point = point or await self.targets.evaluate('(targets, index) => targets[index].point()', index)
         if not point:
             raise ActionError('offscreen', TARGET_ERRORS['offscreen'])
@@ -389,20 +587,57 @@ class AgentBrowser:
             const entry = targets[index], error = entry.validate(point);
             if (error) return {error};
             const rect = entry.el.getBoundingClientRect(), style = getComputedStyle(entry.el);
-            return {position:{x:point.x-rect.left-parseFloat(style.borderLeftWidth),
+            return {opensTab: entry.el.closest('a[target]')?.target.toLowerCase() === '_blank',
+                position:{x:point.x-rect.left-parseFloat(style.borderLeftWidth),
                 y:point.y-rect.top-parseFloat(style.borderTopWidth)}};
         }''', [index, point])
         if check.get('error'):
             code = check['error']
             raise ActionError(code, TARGET_ERRORS[code])
-        await target.as_element().click(position=check['position'], timeout=1500)
+        options = {'position': check['position'], 'timeout': 1500, 'no_wait_after': True}
+        if shift:
+            options['modifiers'] = ['Shift']
+        if check['opensTab']:
+            page = self.page
+            opened = asyncio.Event()
+            on_popup = lambda *args: opened.set()
+            page.on('popup', on_popup)
+            try:
+                await target.as_element().click(**options)
+                try:
+                    await asyncio.wait_for(opened.wait(), timeout=1.5)
+                except asyncio.TimeoutError:
+                    pass
+            finally:
+                page.remove_listener('popup', on_popup)
+        else:
+            await target.as_element().click(**options)
         if self.preview is not None:
             self.preview.mark(point)
+
+    async def upload_to_target(self, file_id, target, index):
+        path = file_path(self.files_root / 'uploads', file_id) if self.files_root and file_id else None
+        if path is None:
+            raise ActionError('file_unavailable', 'Сначала добавьте тестовый файл в Tabrin.')
+        if not self.allows(self.page.url):
+            raise ActionError('origin_not_allowed', 'Загрузка доступна на разрешённых сайтах.')
+        if await target.evaluate('element => element.matches("input[type=file]")'):
+            await target.as_element().set_input_files(path, timeout=1500)
+        else:
+            async with self.page.expect_file_chooser(timeout=3000) as pending:
+                await self.click_target_point(target, index, None)
+            chooser = await pending.value
+            try:
+                await chooser.set_files(path, timeout=1500)
+            finally:
+                if self.chooser == chooser:
+                    self.chooser = None
 
     async def act(self, action):
         started = perf_counter()
         result = {'ok': False}
         try:
+            await self.sync_tabs()
             if action.action == 'navigate':
                 await self.navigate(action.url)
             else:
@@ -410,13 +645,17 @@ class AgentBrowser:
                     raise ActionError('stale_snapshot', 'Снимок устарел. Повторите выбор по новому снимку.')
                 if not await self.targets.evaluate('targets => targets.isCurrent()'):
                     raise ActionError('stale_snapshot', TARGET_ERRORS['stale_snapshot'])
-                if action.action in {'click', 'fill', 'select', 'reveal'}:
+                if action.action in TARGET_ACTIONS:
                     if action.action in {'fill', 'select'} and action.value is None:
                         raise ActionError('missing_value', 'Для этого действия нужно значение value.')
                     await self.use_target(action)
+                elif action.action == 'back':
+                    await self.go_back()
                 elif action.action == 'press':
                     if not action.key:
                         raise ActionError('missing_key', 'Укажите клавишу key.')
+                    if not await self.targets.evaluate('targets => targets.focusIsCurrent()'):
+                        raise ActionError('stale_snapshot', TARGET_ERRORS['stale_snapshot'])
                     await self.page.keyboard.press(action.key)
                 elif action.action == 'scroll':
                     await self.page.evaluate('pixels => window.scrollBy({top:pixels,behavior:"instant"})', action.pixels)
@@ -449,17 +688,14 @@ async def prepare_context(context, allowed, headed):
 def attach_browser(page, allowed, headed):
     browser = AgentBrowser(page, allowed, headed=headed)
     browser.preview = PagePreview(page)
-
-    def navigation(frame):
-        if frame == page.main_frame:
-            browser.preview.invalidate()
-
-    page.on('popup', lambda popup: asyncio.create_task(popup.close()))
-    page.on('framenavigated', navigation)
+    browser.watch_tab(page)
     return browser
 
 
 async def close_browser(browser):
+    for task in browser.download_tasks:
+        task.cancel()
+    await asyncio.gather(*browser.download_tasks, return_exceptions=True)
     await browser.preview.close()
     await browser.close()
 
@@ -484,6 +720,7 @@ async def lifespan(app):
             if previous != page:
                 await previous.close()
         browser = attach_browser(page, allowed, headed)
+        browser.files_root = runtime / 'files'
         app.state.browser = browser
         app.state.sessions = {'main': browser}
         app.state.chromium = playwright.chromium
@@ -571,6 +808,7 @@ async def create_session(body: Name):
         try:
             await prepare_context(context, main.allowed_origins, main.headed)
             browser = attach_browser(await context.new_page(), main.allowed_origins, main.headed)
+            browser.files_root = main.files_root
         except BaseException:
             await context.close()
             raise
@@ -590,7 +828,7 @@ async def delete_session(session: str):
             raise HTTPException(404, 'Сессия не найдена.')
         async with browser.lock:
             await close_browser(browser)
-            await browser.page.context.close()
+            await browser.context.close()
         if len(app.state.sessions) == 1 and app.state.extra_browser is not None:
             await app.state.extra_browser.close()
             app.state.extra_browser = None
@@ -599,7 +837,18 @@ async def delete_session(session: str):
 
 def recording_status(browser):
     recording = browser.recording
-    return None if recording is None else {'steps': len(recording['steps']), 'error': recording.get('error')}
+    return None if recording is None else {
+        'name': recording.get('name'), 'steps': len(recording['steps']), 'error': recording.get('error')
+    }
+
+
+@app.get('/api/workspace')
+async def case_workspace():
+    return {'cases': app.state.case_store.catalog(), 'sessions': [
+        {'id': browser.session_id, 'name': browser.name, 'owner': browser.control_owner,
+         'recording': recording_status(browser), 'running_case': browser.running_case}
+        for browser in app.state.sessions.values()
+    ]}
 
 
 @app.get('/api/cases')
@@ -615,7 +864,7 @@ async def get_recording(request: Request):
 
 
 @app.post('/api/cases/record')
-async def begin_recording(request: Request):
+async def begin_recording(request: Request, body: RecordingName | None = None):
     browser, _ = browser_scope(request)
     async with browser.lock:
         if browser.control_owner == 'human' or browser.recording is not None:
@@ -623,7 +872,7 @@ async def begin_recording(request: Request):
         state = await browser.observe()
         if sensitive_url(state['url']):
             raise HTTPException(409, 'Запись недоступна на странице с конфиденциальным URL.')
-        browser.recording = {'start_url': state['url'], 'steps': []}
+        browser.recording = {'start_url': state['url'], 'steps': [], 'name': body.name if body else None}
         return {'recording': recording_status(browser), 'snapshot': state}
 
 
@@ -643,17 +892,39 @@ async def save_case(request: Request, body: Name):
         if not recording or not recording['steps'] or recording.get('error'):
             raise HTTPException(409, recording.get('error') if recording and recording.get('error')
                                 else 'Запишите хотя бы одно действие.')
-        case = app.state.case_store.add(body.name, recording)
+        case = app.state.case_store.add(body.name, recording, browser.name)
         browser.recording = None
         return case
 
 
+@app.get('/api/cases/{case_id}')
+async def get_case(case_id: str, request: Request):
+    browser, _ = browser_scope(request)
+    details = app.state.case_store.details(case_id, browser.session_id)
+    if details is None:
+        raise HTTPException(404, 'Тест-кейс не найден.')
+    return details
+
+
+@app.patch('/api/cases/{case_id}')
+async def rename_case(case_id: str, body: Name):
+    store = app.state.case_store
+    if case_id not in store.cases:
+        raise HTTPException(404, 'Тест-кейс не найден.')
+    case = store.rename(case_id, body.name)
+    return {'id': case['id'], 'name': case['name']}
+
+
 def matches_location(snapshot, expected):
-    return snapshot is not None and snapshot['url'] == expected['url'] and snapshot['dialog'] == expected['dialog']
+    return snapshot is not None and snapshot['url'] == expected['url'] and snapshot['dialog'] == expected['dialog'] and (
+        'focused' not in expected or snapshot.get('focused') == expected['focused']
+    )
 
 
 async def state_with_target(browser, snapshot, step, expected):
     state = page_state(snapshot)
+    if 'focused' in expected and not sensitive_url(snapshot['url']):
+        state['focused'] = snapshot.get('focused')
     if 'target_state' in expected and not sensitive_url(snapshot['url']) and snapshot['url'] == expected['url']:
         state['target_state'] = await browser.case_target_state(step['target'])
     return state
@@ -661,24 +932,37 @@ async def state_with_target(browser, snapshot, step, expected):
 
 async def replay_step(browser, step):
     key = step.get('target')
-    action_fields = ('action', 'value', 'key', 'pixels', 'url')
+    action_fields = ('action', 'value', 'key', 'pixels', 'url', 'file_id', 'shift')
     data = {field: step[field] for field in action_fields if field in step}
-    snapshot = await browser.observe(target=key, limit=2 if key else 40)
     expected_before, expected_after = step['before'], step['after']
+    started = perf_counter()
+    while True:
+        snapshot = await browser.observe(target=key, limit=2 if key else 40)
+        waiting_for_target = key and snapshot['url'] == expected_before['url'] and (
+            snapshot['total'] == 0 or snapshot['total'] == 1 and not snapshot['elements'][0]['actionable']
+            and step['action'] != 'reveal'
+        )
+        timeout = 20 if snapshot.get('loading') else 4.2
+        if not waiting_for_target or perf_counter() - started >= timeout:
+            break
+        await asyncio.sleep(.2)
     before = await state_with_target(browser, snapshot, step, expected_before)
     if not matches_location(snapshot, expected_before) or (
         'target_state' in expected_before and before.get('target_state') != expected_before['target_state']
     ):
-        return {'ok': False, 'reason': 'Исходная страница, диалог или состояние элемента отличаются.',
+        return {'ok': False, 'reason': 'Исходная страница, диалог, фокус или состояние элемента отличаются.',
                 'before': before, 'after': before}
     if key and snapshot['total'] != 1:
-        return {'ok': False, 'reason': 'Цель отсутствует или неоднозначна.', 'before': before, 'after': before}
+        reason = ('Страница ещё загружается, цель пока не появилась.' if snapshot.get('loading') and not snapshot['total']
+                  else 'Цель отсутствует или неоднозначна.')
+        return {'ok': False, 'reason': reason, 'before': before, 'after': before}
     action = Action(**data, snapshot_id=snapshot['snapshot_id'], element=snapshot['elements'][0]['id'] if key else None)
     async with browser.activity.record(action.action, action.element, action.snapshot_id) as event:
         result = await browser.act(action)
         after_snapshot = result.get('snapshot')
         after = None
-        for attempt in range(11 if result['ok'] else 1):
+        attempts = 26 if expected_after['url'] != expected_before['url'] else 11
+        for attempt in range(attempts if result['ok'] else 1):
             after = await state_with_target(browser, after_snapshot, step, expected_after) if after_snapshot else None
             if result['ok'] and matches_location(after_snapshot, expected_after) and (
                 'target_state' not in expected_after or after.get('target_state') == expected_after['target_state']
@@ -687,12 +971,13 @@ async def replay_step(browser, step):
                 verified = bool(expected_after['messages'] or
                                 expected_after['url'] != expected_before['url'] or
                                 expected_after['dialog'] != expected_before['dialog'] or
+                                ('focused' in expected_after and expected_after['focused'] != expected_before.get('focused')) or
                                 ('target_state' in expected_after and
                                  expected_after['target_state'] != expected_before.get('target_state')))
                 return {'ok': True, 'verified': verified}
             if result['ok'] and after_snapshot and sensitive_url(after_snapshot['url']):
                 break
-            if result['ok'] and attempt < 10:
+            if result['ok'] and attempt < attempts - 1:
                 await asyncio.sleep(.2)
                 after_snapshot = await browser.observe()
         if result['ok']:
@@ -712,37 +997,44 @@ async def run_case(case_id: str, request: Request):
         raise HTTPException(404, 'Тест-кейс не найден.')
     if any(sensitive_url(url) for url in case_urls(case)):
         raise HTTPException(409, 'Запишите кейс заново со страницы без конфиденциального URL.')
+    if browser.running_case is not None:
+        raise HTTPException(409, 'Во вкладке уже идёт прогон.')
     async with browser.lock:
         if browser.control_owner == 'human' or browser.recording is not None:
             raise HTTPException(409, 'Для прогона завершите запись и верните управление агенту.')
-        results = []
-        run_id = uuid4().hex[:12]
-        async with activity.record('replay') as event:
-            try:
-                await browser.navigate(case['start_url'])
-                for index, step in enumerate(case['steps'], 1):
-                    result = await replay_step(browser, step)
-                    results.append({'index': index, **result})
-                    if not result['ok']:
-                        break
-            except (ActionError, BrowserError) as error:
-                results.append({'index': len(results) + 1, 'ok': False,
-                                'reason': getattr(error, 'message', 'Страница стала недоступна.')})
-            ok = len(results) == len(case['steps']) and all(step['ok'] for step in results)
-            run = {'id': run_id, 'at': int(time()), 'ok': ok, 'steps': results,
-                   'session_id': browser.session_id, 'session_name': browser.name}
-            if not ok and not browser.page.is_closed() and not sensitive_url(browser.page.url):
-                folder = store.path.parent / 'case-artifacts'
-                folder.mkdir(exist_ok=True)
+        browser.running_case = {'id': case_id, 'name': case['name'], 'step': 0, 'total': len(case['steps'])}
+        try:
+            results = []
+            run_id = uuid4().hex[:12]
+            async with activity.record('replay') as event:
                 try:
-                    await browser.page.screenshot(path=str(folder / f'{run_id}.jpg'), type='jpeg', quality=78, timeout=3000)
-                except BrowserError:
-                    pass
-                else:
-                    run['screenshot'] = f'/api/case-artifacts/{run_id}'
-            store.remember(case_id, browser.session_id, run)
-            event.update(status='ok' if ok else 'error', **({} if ok else {'error': 'case_failed'}))
-        return run
+                    await browser.navigate(case['start_url'])
+                    for index, step in enumerate(case['steps'], 1):
+                        browser.running_case['step'] = index
+                        result = await replay_step(browser, step)
+                        results.append({'index': index, **result})
+                        if not result['ok']:
+                            break
+                except (ActionError, BrowserError) as error:
+                    results.append({'index': len(results) + 1, 'ok': False,
+                                    'reason': getattr(error, 'message', 'Страница стала недоступна.')})
+                ok = len(results) == len(case['steps']) and all(step['ok'] for step in results)
+                run = {'id': run_id, 'at': int(time()), 'ok': ok, 'steps': results,
+                       'session_id': browser.session_id, 'session_name': browser.name}
+                if not ok and not browser.page.is_closed() and not sensitive_url(browser.page.url):
+                    folder = store.path.parent / 'case-artifacts'
+                    folder.mkdir(exist_ok=True)
+                    try:
+                        await browser.page.screenshot(path=str(folder / f'{run_id}.jpg'), type='jpeg', quality=78, timeout=3000)
+                    except BrowserError:
+                        pass
+                    else:
+                        run['screenshot'] = f'/api/case-artifacts/{run_id}'
+                store.remember(case_id, browser.session_id, run)
+                event.update(status='ok' if ok else 'error', error=None if ok else 'case_failed')
+            return run
+        finally:
+            browser.running_case = None
 
 
 @app.get('/api/case-artifacts/{run_id}')
@@ -758,17 +1050,90 @@ async def case_artifact(run_id: str):
 @app.get('/api/trace')
 async def trace(request: Request, revision: int | None = Query(None, ge=0)):
     browser, activity = browser_scope(request)
+    if isinstance(browser, AgentBrowser) and not browser.lock.locked() and (browser.pending_tab or browser.page.is_closed()):
+        async with browser.lock:
+            await browser.sync_tabs()
     if revision == activity.revision:
         return Response(status_code=204)
     return {'revision': activity.revision, 'events': list(activity.events),
             'control': {'owner': browser.control_owner, 'headed': browser.headed},
+            'tabs': browser.tab_list() if isinstance(browser, AgentBrowser) else [],
+            'file_picker': isinstance(browser, AgentBrowser) and browser.control_owner == 'human' and browser.chooser is not None,
             'page_url': browser.page.url if browser.page.url != 'about:blank' else ''}
+
+
+@app.get('/api/tabs')
+async def list_tabs(request: Request):
+    browser, _ = browser_scope(request)
+    if not browser.lock.locked():
+        async with browser.lock:
+            await browser.sync_tabs()
+    return browser.tab_list()
+
+
+@app.get('/api/files')
+async def list_files(request: Request):
+    browser, _ = browser_scope(request)
+    return {'chooser': browser.control_owner == 'human' and browser.chooser is not None,
+            'downloads': downloads_in(browser.downloads)}
+
+
+@app.post('/api/files/uploads', status_code=201)
+async def upload_file(request: Request, name: str = Query(min_length=1, max_length=180), choose: bool = False):
+    browser, _ = browser_scope(request)
+    chooser = browser.chooser if choose and browser.control_owner == 'human' else None
+    if choose and chooser is None:
+        raise HTTPException(409, 'Сначала откройте выбор файла на сайте.')
+    folder = browser.files_root / 'uploads'
+    info = await register_upload(request, folder, name)
+    if chooser is not None:
+        async with browser.lock:
+            await browser.sync_tabs()
+            if browser.control_owner != 'human' or browser.chooser != chooser or not browser.allows(browser.page.url):
+                raise HTTPException(409, 'Окно выбора файла изменилось.')
+            try:
+                await chooser.set_files(file_path(folder, info['id']), timeout=1500)
+            except BrowserError as error:
+                raise HTTPException(409, 'Сайт больше не принимает файл.') from error
+            finally:
+                browser.chooser = None
+                browser.activity.revision += 1
+    return info
+
+
+@app.get('/api/files/downloads/{file_id}')
+async def get_download(request: Request, file_id: str):
+    browser, _ = browser_scope(request)
+    path = file_path(browser.downloads, file_id)
+    if path is None:
+        raise HTTPException(404, 'Скачанный файл не найден.')
+    return FileResponse(path, filename=path.name, media_type='application/octet-stream',
+                        headers={'X-Content-Type-Options': 'nosniff'})
+
+
+@app.post('/api/tabs/{tab_id}/select')
+async def select_tab(request: Request, tab_id: str):
+    browser, _ = browser_scope(request)
+    if browser.running_case is not None:
+        raise HTTPException(409, 'Дождитесь окончания прогона.')
+    async with browser.lock:
+        return await browser.manage_tab(tab_id, close=False)
+
+
+@app.delete('/api/tabs/{tab_id}')
+async def close_tab(request: Request, tab_id: str):
+    browser, _ = browser_scope(request)
+    if browser.running_case is not None:
+        raise HTTPException(409, 'Дождитесь окончания прогона.')
+    async with browser.lock:
+        return await browser.manage_tab(tab_id, close=True)
 
 
 @app.post('/api/control')
 async def control(request: Request, change: Control):
     browser, activity = browser_scope(request)
     async with browser.lock:
+        await browser.sync_tabs()
         if change.owner == 'human' and not browser.headed and not change.embedded:
             return JSONResponse({'detail': 'Запустите локальный браузер с параметром -Visible.'}, status_code=409)
         if browser.page.is_closed():
@@ -786,6 +1151,9 @@ async def control(request: Request, change: Control):
 @app.get('/api/preview')
 async def preview(request: Request, after: int = Query(0, ge=0)):
     browser, activity = browser_scope(request)
+    if isinstance(browser, AgentBrowser) and not browser.lock.locked() and (browser.pending_tab or browser.page.is_closed()):
+        async with browser.lock:
+            await browser.sync_tabs()
     if browser.page.is_closed():
         return JSONResponse(BROWSER_CLOSED, status_code=409)
     try:
@@ -793,7 +1161,11 @@ async def preview(request: Request, after: int = Query(0, ge=0)):
             async with browser.lock:
                 if browser.page.url == 'about:blank':
                     await browser.navigate(BASE_URL + '/demo')
+        tab_id = browser.active_tab_id() if isinstance(browser, AgentBrowser) else None
         data = await browser.preview.read(after)
+        if isinstance(browser, AgentBrowser) and tab_id != browser.active_tab_id():
+            return JSONResponse({'detail': 'Вкладка переключилась. Запрашиваю следующий кадр.'}, status_code=503)
+        data['tab_id'] = tab_id
         data['viewport'] = {**(browser.page.viewport_size or {}), 'revision': browser.viewport_revision}
         return data
     except BrowserError:
@@ -830,12 +1202,18 @@ async def preview_viewport(request: Request, viewport: Viewport):
 async def observe(request: Request, query: str = Query('', max_length=160), offset: int = Query(0, ge=0), limit: int = Query(40, ge=1, le=100)):
     browser, activity = browser_scope(request)
     async with browser.lock:
+        if isinstance(browser, AgentBrowser):
+            await browser.sync_tabs()
         if browser.page.is_closed():
             return JSONResponse(BROWSER_CLOSED, status_code=409)
         if browser.control_owner == 'human':
             return JSONResponse(HUMAN_CONTROL, status_code=409)
         async with activity.record('observe') as event:
-            result = await browser.observe(query, offset, limit)
+            try:
+                result = await browser.observe(query, offset, limit)
+            except BrowserError:
+                event.update(status='error', error='navigation_failed')
+                return JSONResponse({'detail': 'Страница обновляется. Повторите наблюдение.'}, status_code=503)
             trace_result(event, {'ok': True})
             return result
 
@@ -844,6 +1222,8 @@ async def observe(request: Request, query: str = Query('', max_length=160), offs
 async def act(request: Request, action: Action):
     browser, activity = browser_scope(request)
     async with browser.lock:
+        if isinstance(browser, AgentBrowser):
+            await browser.sync_tabs()
         if browser.page.is_closed():
             return BROWSER_CLOSED
         if browser.control_owner == 'human':

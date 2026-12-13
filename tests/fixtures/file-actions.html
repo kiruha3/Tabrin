@@ -1,0 +1,9 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Tabrin file actions</title>
+<button onclick="document.querySelector('input').click()">Upload</button>
+<input type="file" hidden onchange="document.querySelector('output').textContent=this.files[0].name">
+<output></output>
+<a href="data:text/plain,tabrin-test" download="fixture.txt">Download</a>
+<button onclick="document.querySelector('[role=status]').textContent='Activated'">Activate</button>
+<span role="status"></span>

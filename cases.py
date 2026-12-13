@@ -6,8 +6,8 @@ from uuid import uuid4
 
 
 TARGET_FIELDS = ('role', 'name', 'region', 'row', 'kind', 'node', 'test_id')
-TARGET_ACTIONS = {'click', 'fill', 'select', 'reveal'}
-TARGET_STATE_FIELDS = ('checked', 'expanded', 'selected')
+TARGET_ACTIONS = {'click', 'fill', 'select', 'reveal', 'upload'}
+TARGET_STATE_FIELDS = ('checked', 'expanded', 'selected', 'sort')
 SENSITIVE_PARAMETERS = {'token', 'code', 'password', 'secret', 'access_token', 'refresh_token', 'id_token', 'api_key'}
 
 
@@ -58,27 +58,45 @@ class CaseStore:
         self.path = Path(path)
         self.cases = json.loads(self.path.read_text(encoding='utf-8')) if self.path.is_file() else {}
 
-    def add(self, name, recording):
-        case = {'id': uuid4().hex[:12], 'name': name, **recording}
+    def add(self, name, recording, author):
+        case = {**recording, 'id': uuid4().hex[:12], 'name': name, 'author': author}
         self.write({**self.cases, case['id']: case})
         return case
 
+    def rename(self, case_id, name):
+        case = {**self.cases[case_id], 'name': name}
+        self.write({**self.cases, case_id: case})
+        return case
+
+    def details(self, case_id, session_id):
+        case = self.cases.get(case_id)
+        if case is None:
+            return None
+        if any(sensitive_url(url) for url in case_urls(case)):
+            return {'id': case_id, 'name': case['name'], 'steps': [],
+                    'unavailable': 'Запишите кейс заново со страницы без конфиденциального URL.'}
+        scoped = {key: value for key, value in case.items() if key != 'runs'}
+        legacy = scoped.pop('last_run', None)
+        own = case.get('runs', {}).get(session_id)
+        if own:
+            scoped['last_run'] = own
+        elif legacy and session_id == 'main':
+            scoped['last_run'] = legacy
+        return scoped
+
     def for_session(self, session_id):
-        cases = []
-        for case in self.cases.values():
-            if any(sensitive_url(url) for url in case_urls(case)):
-                cases.append({'id': case['id'], 'name': case['name'], 'steps': [],
-                              'unavailable': 'Запишите кейс заново со страницы без конфиденциального URL.'})
-                continue
-            scoped = {key: value for key, value in case.items() if key != 'runs'}
-            legacy = scoped.pop('last_run', None)
-            own = case.get('runs', {}).get(session_id)
-            if own:
-                scoped['last_run'] = own
-            elif legacy and session_id == 'main':
-                scoped['last_run'] = legacy
-            cases.append(scoped)
-        return cases
+        return [self.details(case_id, session_id) for case_id in self.cases]
+
+    def catalog(self):
+        items = []
+        fields = ('id', 'ok', 'at', 'session_id', 'session_name')
+        for case in reversed(tuple(self.cases.values())):
+            runs = case.get('runs', {}).values()
+            items.append({'id': case['id'], 'name': case['name'], 'author': case.get('author'),
+                          'steps': len(case['steps']), 'runs': [
+                              {field: run[field] for field in fields if field in run} for run in runs
+                          ]})
+        return items
 
     def remember(self, case_id, session_id, run):
         case = self.cases[case_id]

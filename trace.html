@@ -27,6 +27,14 @@ border-radius:8px 8px 0 0;color:var(--muted);font-weight:620}
 .header-actions button{font:inherit;border:1px solid var(--line);border-radius:8px;color:var(--green);background:white;padding:5px 8px;cursor:pointer}
 .browser-bar{display:grid;grid-template-columns:minmax(0,1fr) max-content;gap:8px;margin:0 0 12px}
 .address-row{display:flex;gap:6px;min-width:0}.address-row input{min-width:0;flex:1}
+.page-tabs{display:flex;gap:6px;overflow-x:auto;margin:0 0 8px;padding:2px}
+.page-tab{display:flex;flex:none;gap:2px}
+.page-tab button{min-height:32px;padding:4px 9px;border:1px solid var(--line);border-radius:8px;background:#fff;color:var(--text);font:inherit;font-size:13px;cursor:pointer}
+.page-tab button:hover{border-color:var(--green)}
+.page-tab button:first-child{max-width:235px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.page-tab button[aria-current=page]{background:#e5f4ed;border-color:#76a992;font-weight:600}
+.transfer{margin:0 0 8px;font-size:13px}.transfer summary{cursor:pointer;width:max-content}
+.transfer label{display:block;margin:6px 0}.transfer input{max-width:100%}.transfer ul{margin:5px 0;padding-left:22px}
 .browser-bar button,.browser-bar input,.session-bar button,.session-bar select,.workspace input,.workspace button,.workspace select{
 font:inherit;border:1px solid var(--line);border-radius:8px;padding:7px 9px;background:white;color:var(--text)}
 .browser-bar button,.session-bar button,.workspace button{font-weight:620;cursor:pointer}
@@ -35,9 +43,20 @@ font:inherit;border:1px solid var(--line);border-radius:8px;padding:7px 9px;back
 .copy-status{position:fixed;top:14px;right:18px;z-index:4;margin:0;padding:7px 10px;background:#e5f1eb;
 color:var(--green);border:1px solid var(--line);border-radius:8px;pointer-events:none}
 .sidebar{display:grid;gap:10px;min-width:0}.layout.wide{grid-template-columns:minmax(0,1fr)}.sidebar .panel{padding:10px 12px}.workspace h2{font-size:17px;margin:0 0 10px}
-.workspace .toolbar + .toolbar{margin-top:8px}.workspace .case-picker{display:grid;grid-template-columns:minmax(0,1fr)}
-.case-picker select{width:100%}.case-picker button{justify-self:start}
-.workspace :is(input,select){min-width:0;max-width:100%;flex:1}
+.workspace .toolbar + .toolbar{margin-top:8px}
+.workspace .toolbar input{width:100%;min-width:0}
+.case-list,.case-activity,.case-outcomes{list-style:none;padding:0;margin:8px 0}
+.case-list{max-height:min(310px,33vh);overflow:auto;border:1px solid var(--line);border-radius:8px}
+.case-list li+li{border-top:1px solid var(--line)}
+.workspace .case-list button{display:grid;gap:2px;width:100%;min-width:0;border:0;border-radius:0;text-align:left;
+overflow-wrap:anywhere;line-height:1.35}
+.workspace .case-list button[aria-pressed=true]{background:#e5f1eb;color:var(--green)}
+.case-list button span+span,.case-activity,.case-outcomes{font-size:12px;color:var(--muted)}
+.case-activity li{padding:5px 0;border-bottom:1px solid var(--line);overflow-wrap:anywhere}
+.case-outcomes{max-height:120px;overflow:auto}
+.case-buttons{display:flex;flex-wrap:wrap;gap:6px;margin:6px 0}.workspace .case-buttons button{font-size:13px}
+#case-dialog input[type=text]{width:100%}#case-dialog label{display:block;margin:6px 0}
+.workspace :is(input,select){min-width:0;max-width:100%}
 .workspace ol{padding-left:22px}.viewport-actions details[open]{flex-basis:100%}.workspace summary{cursor:pointer}.workspace details{margin-top:10px}
 .case-state{margin:8px 0;font-size:13px;overflow-wrap:anywhere}.case-state dt{font-weight:650}.case-state dd{margin:0 0 6px}
 .notice-error{color:#8a3525}.viewport-actions details{font-size:13px}.viewport-actions details div{display:flex;gap:6px;flex-wrap:wrap;margin-top:6px}
@@ -60,14 +79,14 @@ border:1px solid var(--line);border-radius:6px 0 0 0;background:#fff;color:var(-
 .journal th:nth-child(2){width:66px}.journal th:last-child{width:59px}
 .journal td:last-child{white-space:nowrap}
 
-:is(#session-dialog,#connection-dialog){width:min(380px,calc(100% - 24px));border:1px solid var(--line);border-radius:14px;
+:is(#session-dialog,#connection-dialog,#case-dialog){width:min(380px,calc(100% - 24px));border:1px solid var(--line);border-radius:14px;
 padding:20px;background:#fff;color:var(--text);box-shadow:0 12px 40px #172b2c26}
-:is(#session-dialog,#connection-dialog)::backdrop{background:#172b2c66}
-:is(#session-dialog,#connection-dialog) h2{font-size:20px;margin:0 0 12px}
+:is(#session-dialog,#connection-dialog,#case-dialog)::backdrop{background:#172b2c66}
+:is(#session-dialog,#connection-dialog,#case-dialog) h2{font-size:20px;margin:0 0 12px}
 #session-dialog label{display:grid;gap:6px}
-#session-dialog input,:is(#session-dialog,#connection-dialog) button{font:inherit;border:1px solid var(--line);border-radius:8px;
+#session-dialog input,#case-dialog input[type=text],:is(#session-dialog,#connection-dialog,#case-dialog) button{font:inherit;border:1px solid var(--line);border-radius:8px;
 padding:7px 10px;background:white;color:var(--text)}
-:is(#session-dialog,#connection-dialog) .dialog-actions{display:flex;justify-content:flex-end;gap:8px;margin-top:14px}
+:is(#session-dialog,#connection-dialog,#case-dialog) .dialog-actions{display:flex;justify-content:flex-end;gap:8px;margin-top:14px}
 #session-dialog #session-submit{background:var(--green);color:white;cursor:pointer}
 #session-dialog :disabled{opacity:.55}
 #connection-dialog{width:min(560px,calc(100% - 24px))}
@@ -89,6 +108,7 @@ border-radius:8px;padding:8px;font:12px/1.5 ui-monospace,monospace;color:var(--t
             <button type="button" id="new-session">Новый агент</button>
             <button type="button" id="close-session" aria-label="Закрыть сессию" title="Закрыть сессию" hidden>×</button>
         </div>
+    <nav id="page-tabs" class="page-tabs" aria-label="Вкладки сайта" hidden></nav>
     <div class="browser-bar">
         <form class="address-row" id="address-form">
             <input id="address" type="text" inputmode="url" aria-label="Адрес сайта" placeholder="Адрес сайта" spellcheck="false">
@@ -99,6 +119,12 @@ border-radius:8px;padding:8px;font:12px/1.5 ui-monospace,monospace;color:var(--t
             <button id="handoff" type="button">Взять управление</button>
         </div>
     </div>
+    <details id="file-panel" class="transfer">
+        <summary id="file-summary">Файлы</summary>
+        <label>Добавить тестовый файл <input id="local-file" type="file"></label>
+        <p id="file-status" role="status" hidden></p>
+        <ul id="downloads" aria-label="Скачанные файлы" hidden></ul>
+    </details>
     <div id="layout" class="layout">
     <section class="panel" aria-label="Превью страницы">
         <div class="preview-toolbar">
@@ -124,16 +150,21 @@ border-radius:8px;padding:8px;font:12px/1.5 ui-monospace,monospace;color:var(--t
     <section class="panel workspace" aria-label="Сессии и тест-кейсы">
         <h2>Тест-кейсы</h2>
         <div class="toolbar">
-            <button type="button" id="record">Начать запись</button>
-            <button type="button" id="cancel-record" hidden>Отменить запись</button>
             <input id="case-name" maxlength="100" placeholder="Название тест-кейса" aria-label="Название тест-кейса">
-            <button type="button" id="save-case" disabled>Сохранить как тест-кейс</button>
+            <button type="button" id="record">Начать запись</button>
+            <button type="button" id="save-case" hidden disabled>Сохранить</button>
+            <button type="button" id="cancel-record" hidden>Отменить запись</button>
         </div>
         <p id="record-status" class="status" role="status" hidden></p>
-        <div class="toolbar case-picker">
-            <select id="cases" aria-label="Тест-кейс"><option value="">Выберите кейс</option></select>
-            <button type="button" id="run-case" disabled>Запустить кейс</button>
+        <ul id="case-activity" class="case-activity" aria-label="Работа агентов" hidden></ul>
+        <ul id="case-list" class="case-list" aria-label="Сохранённые тест-кейсы" hidden></ul>
+        <p id="case-empty">Тест-кейсов пока нет.</p>
+        <div id="case-buttons" class="case-buttons" hidden>
+            <button type="button" id="run-case" disabled>Запустить</button>
+            <button type="button" id="batch-case" disabled>В нескольких вкладках</button>
+            <button type="button" id="rename-case" disabled>Переименовать</button>
         </div>
+        <ul id="case-outcomes" class="case-outcomes" aria-label="Результаты по вкладкам" hidden></ul>
         <p id="case-notice" role="status" hidden></p>
         <details id="case-result" hidden open>
             <summary id="case-summary"></summary><ol id="case-steps"></ol>
@@ -159,6 +190,18 @@ border-radius:8px;padding:8px;font:12px/1.5 ui-monospace,monospace;color:var(--t
         </div>
     </form>
 </dialog>
+<dialog id="case-dialog" aria-labelledby="case-dialog-title">
+    <form id="case-form">
+        <h2 id="case-dialog-title"></h2>
+        <label id="rename-label">Название тест-кейса<input type="text" id="rename-name" maxlength="100"></label>
+        <div id="batch-targets"></div>
+        <p id="case-dialog-error" class="notice-error" role="alert" hidden></p>
+        <div class="dialog-actions">
+            <button type="button" id="case-dialog-cancel">Отмена</button>
+            <button type="submit" id="case-dialog-submit"></button>
+        </div>
+    </form>
+</dialog>
 <dialog id="connection-dialog" aria-labelledby="connection-title">
     <h2 id="connection-title">Подключение агента</h2>
     <p>Скопируйте выделенный текст и передайте его агенту.</p>
@@ -168,16 +211,28 @@ border-radius:8px;padding:8px;font:12px/1.5 ui-monospace,monospace;color:var(--t
 <script>
 const byId = id => document.getElementById(id);
 const session = new URLSearchParams(location.search).get('session') || 'main';
-const sessionTabs = byId('session-tabs'), casesSelect = byId('cases'), address = byId('address');
+const sessionTabs = byId('session-tabs'), caseList = byId('case-list'), address = byId('address');
 const sessionQuery = id => id === 'main' ? '' : '?session=' + encodeURIComponent(id);
 let recording = null;
 let cases = [];
-let statusTimer;
+let workspaceTimer;
+let workspacePending = false;
+let workspaceVersion = 0;
+let workspaceSupported = true;
+let availableSessions = [];
+let rosterKey;
+let selectedCase = '';
+let selectedDetails;
+let legacyCases = [];
+let caseListKey;
+let activityKey;
+let outcomesKey;
 let busy = false;
 if (session && session !== 'main') byId('console-link').href = '/console?session=' + encodeURIComponent(session);
-function apiFetch(path, options) {
+function apiFetch(path, options, sessionId = session) {
     const url = new URL(path, location.origin);
-    if (session && session !== 'main') url.searchParams.set('session', session);
+    if (sessionId !== 'main') url.searchParams.set('session', sessionId);
+    else url.searchParams.delete('session');
     return fetch(url, options);
 }
 function showNotice(message, error = false) {
@@ -187,9 +242,9 @@ function showNotice(message, error = false) {
     field.classList.toggle('notice-error',error);
 }
 
-async function request(path, data) {
-    const response = await apiFetch(path, data ? {method:'POST',headers:{'Content-Type':'application/json'},
-        body:JSON.stringify(data)} : {});
+async function request(path, data, sessionId = session, method = data ? 'POST' : 'GET') {
+    const response = await apiFetch(path, data ? {method,headers:{'Content-Type':'application/json'},
+        body:JSON.stringify(data)} : {method}, sessionId);
     const result = await response.json();
     if (!response.ok) throw new Error(result.detail || 'Команда недоступна.');
     return {data:result};
@@ -209,15 +264,17 @@ async function run(operation) {
     }
 }
 
-const operations = {observe:'Получить DOM', navigate:'Перейти на страницу', click:'Нажать',
+const operations = {observe:'Получить DOM', navigate:'Перейти на страницу', back:'Назад', click:'Нажать',
     fill:'Ввести текст', select:'Выбрать', press:'Нажать клавишу', scroll:'Прокрутить',
-    reveal:'Прокрутить к элементу', screenshot:'Сделать скриншот', article:'Прочитать статью', replay:'Прогнать тест-кейс'};
+    reveal:'Прокрутить к элементу', screenshot:'Сделать скриншот', article:'Прочитать статью',
+    replay:'Прогнать тест-кейс', upload:'Загрузить файл'};
 const statuses = {running:'Выполняется', ok:'Готово', error:'Ошибка', cancelled:'Отменено'};
 const errors = {target_changed:'Цель изменилась', target_blocked:'Цель недоступна', blocked:'Цель перекрыта',
     offscreen:'Цель вне экрана', stale_snapshot:'Снимок устарел', origin_not_allowed:'Адрес недоступен',
     navigation_failed:'Страница не открылась', unknown_element:'ID не найден', missing_value:'Нет значения',
     missing_key:'Нет клавиши', action_failed:'Команда не завершилась', expectation_failed:'Ожидание не выполнено', case_failed:'Прогон остановлен', article_ambiguous:'Несколько областей статьи',
-    article_unavailable:'Статья недоступна', snapshot_unavailable:'Команда выполнена, снимок недоступен'};
+    article_unavailable:'Статья недоступна', snapshot_unavailable:'Команда выполнена, снимок недоступен',
+    file_unavailable:'Тестовый файл не найден'};
 const time = new Intl.DateTimeFormat('ru', {hour:'2-digit', minute:'2-digit', second:'2-digit'});
 let revision;
 let timer;
@@ -231,6 +288,8 @@ let sending = false;
 let previewTimer;
 let pointerTimer;
 let markerAt;
+let pageTabKey;
+let activePageTab;
 let viewport;
 let drag;
 const grip = byId('grip');
@@ -239,6 +298,103 @@ const heightInput = byId('custom-height');
 const screen = byId('screen');
 const frameImage = byId('frame');
 const previewNote = byId('preview-note');
+const filePanel = byId('file-panel'), localFile = byId('local-file');
+let filePicker = false;
+let downloadKey;
+
+async function refreshFiles() {
+    try {
+        const {data} = await request('/api/files');
+        const key = JSON.stringify(data.downloads);
+        if (key === downloadKey) return;
+        downloadKey = key;
+        const downloads = byId('downloads');
+        downloads.hidden = !data.downloads.length;
+        downloads.replaceChildren(...data.downloads.map(file => {
+            const item = document.createElement('li');
+            const link = document.createElement('a');
+            link.textContent = file.name;
+            link.href = '/api/files/downloads/' + encodeURIComponent(file.id) + sessionQuery(session);
+            item.append(link);
+            return item;
+        }));
+    } catch (error) {
+        const status = byId('file-status');
+        status.hidden = false;
+        status.textContent = error.message;
+    }
+}
+
+filePanel.addEventListener('toggle', () => {if (filePanel.open) refreshFiles();});
+localFile.onchange = async () => {
+    const file = localFile.files[0];
+    if (!file) return;
+    const choose = filePicker;
+    const status = byId('file-status');
+    status.hidden = false;
+    status.textContent = 'Добавляю ' + file.name + '…';
+    localFile.disabled = true;
+    try {
+        const response = await apiFetch('/api/files/uploads?name=' + encodeURIComponent(file.name) + '&choose=' + choose,
+            {method:'POST', headers:{'Content-Type':'application/octet-stream'},body:file});
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.detail || 'Файл не добавлен.');
+        status.textContent = choose ? 'Выбран ' + data.name : data.name + ' · ID ' + data.id;
+        poll();
+    } catch (error) {
+        status.textContent = error.message;
+    } finally {
+        localFile.value = '';
+        localFile.disabled = false;
+    }
+};
+
+function renderPageTabs(tabs) {
+    const active = tabs.find(tab => tab.active);
+    if (activePageTab && active?.id !== activePageTab && frame?.tab_id !== active?.id) {
+        frame = null;
+        screen.hidden = true;
+        byId('pointer').hidden = true;
+    }
+    activePageTab = active?.id;
+    const key = JSON.stringify(tabs);
+    if (key === pageTabKey) return;
+    pageTabKey = key;
+    const list = byId('page-tabs');
+    list.hidden = tabs.length < 2;
+    list.replaceChildren(...tabs.map(tab => {
+        const group = document.createElement('span');
+        group.className = 'page-tab';
+        const select = document.createElement('button');
+        const close = document.createElement('button');
+        const url = tab.url && new URL(tab.url);
+        select.textContent = url ? url.pathname : 'Вкладка';
+        if (url) {
+            try { select.textContent = decodeURI(url.pathname); } catch {}
+        }
+        select.title = tab.url || select.textContent;
+        if (tab.active) select.setAttribute('aria-current', 'page');
+        select.onclick = () => updatePageTab(tab.id, false);
+        close.textContent = '×';
+        close.setAttribute('aria-label', 'Закрыть вкладку ' + select.textContent);
+        close.onclick = () => updatePageTab(tab.id, true);
+        group.append(select, close);
+        return group;
+    }));
+}
+
+async function updatePageTab(id, close) {
+    try {
+        const path = '/api/tabs/' + encodeURIComponent(id) + (close ? '' : '/select');
+        const {data} = await request(path, undefined, session, close ? 'DELETE' : 'POST');
+        renderPageTabs(data);
+        showNotice('');
+        poll();
+        pollPreview();
+    } catch (error) {
+        showNotice(error.message, true);
+    }
+}
 
 function renderControl(control) {
     byId('control').hidden = false;
@@ -298,7 +454,7 @@ async function pollPreview() {
             loaded.src = source;
             await loaded.decode();
             if (!enabled || sending) return;
-            frame = data.frame;
+            frame = {...data.frame, tab_id:data.tab_id};
             if (document.activeElement !== address && frame.url) address.value = frame.url;
             latestId = frame.id;
             frameImage.src = source;
@@ -493,6 +649,11 @@ async function poll() {
             revision = data.revision;
             render(data.events);
             renderControl(data.control);
+            renderPageTabs(data.tabs || []);
+            if (data.file_picker && !filePicker) filePanel.open = true;
+            filePicker = !!data.file_picker;
+            byId('file-summary').textContent = filePicker ? 'Выбрать файл для сайта' : 'Файлы';
+            if (filePanel.open) refreshFiles();
             if (document.activeElement !== address && data.page_url) address.value = data.page_url;
         }
         byId('status').textContent = 'Прямой эфир · последние 120 команд';
@@ -504,15 +665,26 @@ async function poll() {
     }
 }
 
+const activeAgent = () => availableSessions.find(item => item.id === session);
+const currentCase = () => cases.find(item => item.id === selectedCase);
+const readyAgents = () => availableSessions.filter(item => item.owner === 'agent' && !item.recording && !item.running_case);
+
 function renderCaseControls() {
-    byId('record').disabled = !!recording;
+    const active = activeAgent();
+    const selected = currentCase();
+    const available = active?.owner === 'agent' && !active.running_case;
+    byId('record').disabled = busy || !available;
     byId('record').hidden = !!recording;
     byId('cancel-record').hidden = !recording;
-    byId('case-name').hidden = !recording;
+    byId('cancel-record').disabled = busy;
     byId('save-case').hidden = !recording;
-    byId('save-case').disabled = !recording || !recording.steps || !!recording.error;
-    const selected = cases.find(item => item.id === casesSelect.value);
-    byId('run-case').disabled = !!recording || !selected || !!selected.unavailable;
+    byId('save-case').disabled = busy || !recording?.steps || !!recording.error;
+    byId('case-buttons').hidden = !selected;
+    byId('run-case').disabled = busy || !available || !!recording || !selected || !!selectedDetails?.unavailable;
+    byId('batch-case').hidden = !workspaceSupported;
+    byId('batch-case').disabled = busy || !selected || readyAgents().length < 2 || !!selectedDetails?.unavailable;
+    byId('rename-case').hidden = !workspaceSupported;
+    byId('rename-case').disabled = busy || !selected;
     const status = byId('record-status');
     status.hidden = !recording;
     status.textContent = recording?.error || (recording ? 'Запись · шагов: ' + recording.steps : '');
@@ -576,39 +748,163 @@ function caseDetails(run, savedCase) {
     if (run?.screenshot) screenshot.href = run.screenshot;
 }
 
-async function readRecording() {
-    const {data} = await request('/api/cases/record');
-    recording = data.recording;
+function renderCatalog() {
+    const rows = cases.map(item => {
+        const passed = item.runs.filter(run => run.ok).length;
+        const outcome = item.runs.length > 1 ? passed + ' из ' + item.runs.length + ' пройдено' :
+            item.runs.length ? (passed ? 'Пройден' : 'Остановлен') : '';
+        const info = [item.author, item.steps + ' шаг.', outcome].filter(Boolean).join(' · ');
+        return {id:item.id,name:item.name,info};
+    });
+    const key = JSON.stringify([rows, selectedCase]);
+    if (key === caseListKey) return;
+    caseListKey = key;
+    const focus = document.activeElement?.dataset.caseId;
+    const scroll = caseList.scrollTop;
+    caseList.replaceChildren(...rows.map(item => {
+        const row = document.createElement('li');
+        const button = document.createElement('button');
+        const title = document.createElement('span');
+        const info = document.createElement('span');
+        button.type = 'button';
+        button.dataset.caseId = item.id;
+        button.setAttribute('aria-pressed', item.id === selectedCase);
+        title.textContent = item.name;
+        info.textContent = item.info;
+        button.append(title, info);
+        button.onclick = () => selectCase(item.id);
+        row.append(button);
+        return row;
+    }));
+    caseList.scrollTop = scroll;
+    if (focus) [...caseList.querySelectorAll('button')].find(button => button.dataset.caseId === focus)?.focus({preventScroll:true});
+    caseList.hidden = !rows.length;
+    byId('case-empty').hidden = !!rows.length;
 }
 
-async function loadCases(selected = casesSelect.value) {
-    const {data} = await request('/api/cases');
-    recording = data.recording;
-    cases = data.cases;
-    casesSelect.replaceChildren(new Option('Выберите кейс', ''), ...cases.map(item => new Option(item.name, item.id)));
-    casesSelect.value = selected;
-    if (casesSelect.selectedIndex < 0) casesSelect.value = '';
-    showCase();
+function renderCaseActivity() {
+    const lines = availableSessions.flatMap(item => {
+        if (item.recording) {
+            const status = item.recording.error ? 'Запись остановлена' : 'Запись · ' + item.recording.steps + ' шаг.';
+            return [item.name + ' · ' + (item.recording.name || 'Без названия') + ' · ' + status];
+        }
+        const run = item.running_case;
+        if (!run) return [];
+        const name = cases.find(entry => entry.id === run.id)?.name || run.name;
+        return [item.name + ' · ' + name + ' · ' + (run.step ? 'Шаг ' + run.step + ' из ' + run.total : 'Подготовка')];
+    });
+    const key = JSON.stringify(lines);
+    if (key === activityKey) return;
+    activityKey = key;
+    const section = byId('case-activity');
+    section.replaceChildren(...lines.map(text => {
+        const li = document.createElement('li'); li.textContent = text; return li;
+    }));
+    section.hidden = !lines.length;
 }
 
-function showCase() {
-    const selected = cases.find(item => item.id === casesSelect.value);
-    caseDetails(selected?.last_run, selected);
+function renderCaseOutcomes() {
+    const runs = currentCase()?.runs || [];
+    const key = JSON.stringify(runs);
+    if (key === outcomesKey) return;
+    outcomesKey = key;
+    const section = byId('case-outcomes');
+    section.replaceChildren(...runs.slice().reverse().map(run => {
+        const li = document.createElement('li');
+        li.textContent = (run.session_name || 'Сессия') + ' · ' + (run.ok ? 'Пройден' : 'Остановлен');
+        return li;
+    }));
+    section.hidden = !runs.length;
+}
+
+async function selectCase(id, actualRun) {
+    if (id !== selectedCase) {
+        selectedCase = id;
+        selectedDetails = null;
+        caseDetails(null, null);
+    }
+    renderCatalog();
+    renderCaseOutcomes();
+    renderCaseControls();
+    if (!id) return;
+    try {
+        const item = workspaceSupported ? (await request('/api/cases/' + encodeURIComponent(id))).data :
+            legacyCases.find(entry => entry.id === id);
+        if (selectedCase !== id) return;
+        selectedDetails = item;
+        caseDetails(actualRun || item?.last_run,item);
+        renderCaseControls();
+    } catch (error) {
+        if (selectedCase === id) showNotice(error.message,true);
+    }
+}
+
+function renderSessionTabs() {
+    const roster = availableSessions.map(({id,name}) => ({id,name}));
+    const key = JSON.stringify(roster);
+    if (rosterKey === key) return;
+    rosterKey = key;
+    sessionTabs.replaceChildren(...roster.map(item => {
+        const tab = document.createElement('a');
+        tab.textContent = item.name;
+        tab.href = '/' + sessionQuery(item.id);
+        tab.title = item.name;
+        if (item.id === session) tab.setAttribute('aria-current','page');
+        return tab;
+    }));
+    sessionTabs.querySelector('[aria-current=page]')?.scrollIntoView({block:'nearest',inline:'nearest'});
+}
+
+async function refreshWorkspace() {
+    const version = ++workspaceVersion;
+    if (workspaceSupported) {
+        const response = await apiFetch('/api/workspace', {signal:AbortSignal.timeout(3000)});
+        if (response.status === 404) workspaceSupported = false;
+        else {
+            if (!response.ok) throw new Error('Список сценариев недоступен.');
+            const data = await response.json();
+            if (version !== workspaceVersion) return;
+            availableSessions = data.sessions;
+            cases = data.cases;
+        }
+    }
+    if (!workspaceSupported) {
+        const [{data}, {data:roster}] = await Promise.all([request('/api/cases'),request('/api/sessions')]);
+        if (version !== workspaceVersion) return;
+        legacyCases = data.cases;
+        cases = legacyCases.map(item => ({id:item.id,name:item.name,author:item.author,steps:item.steps.length,
+            runs:item.last_run ? [item.last_run] : []}));
+        availableSessions = roster.map(item => item.id === session ? {...item,owner,recording:data.recording} : item);
+    }
+    const active = activeAgent();
+    if (!active) { location.href = '/'; return; }
+    activeSessionName = active.name;
+    copyConnection.disabled = false;
+    byId('close-session').hidden = session === 'main';
+    renderSessionTabs();
+    recording = active.recording;
+    if (recording?.name && !byId('case-name').value) byId('case-name').value = recording.name;
+    renderCatalog();
+    renderCaseActivity();
+    renderCaseOutcomes();
+    if (!busy && selectedDetails) {
+        const last = currentCase()?.runs.find(run => run.session_id === session);
+        if (last && last.id !== selectedDetails.last_run?.id) await selectCase(selectedCase);
+    }
     renderCaseControls();
 }
 
-function pollRecording() {
-    clearTimeout(statusTimer);
-    if (!recording) return;
-    statusTimer = setTimeout(async () => {
-        if (!busy && !document.hidden) {
-            try { await readRecording(); renderCaseControls(); }
-            catch { showNotice('Статус записи недоступен.', true); }
-        }
-        pollRecording();
-    }, 1000);
+async function pollWorkspace() {
+    clearTimeout(workspaceTimer);
+    if (document.hidden || workspacePending) return;
+    workspacePending = true;
+    try { await refreshWorkspace(); }
+    catch (error) { if (!busy) showNotice(error.message,true); }
+    finally {
+        workspacePending = false;
+        if (!document.hidden) workspaceTimer = setTimeout(pollWorkspace, 850);
+    }
 }
-
 
 const sessionDialog = byId('session-dialog');
 const sessionName = byId('session-name');
@@ -656,37 +952,108 @@ byId('session-form').onsubmit = async event => {
         sessionSubmit.textContent = closingSession ? 'Закрыть вкладку' : 'Создать';
     }
 };
-casesSelect.onchange = showCase;
 byId('record').onclick = () => run(async () => {
-    const {data} = await request('/api/cases/record', {});
+    const input = byId('case-name');
+    const name = input.value.trim();
+    if (!name) { input.focus(); throw new Error('Укажите название тест-кейса.'); }
+    const {data} = await request('/api/cases/record', {name});
     recording = data.recording;
-    pollRecording();
-    showNotice('Запись началась.');
+    await refreshWorkspace();
+    showNotice('');
 });
 byId('cancel-record').onclick = () => run(async () => {
     await request('/api/cases/cancel', {});
     recording = null;
-    pollRecording();
+    await refreshWorkspace();
     showNotice('Запись отменена.');
 });
 byId('save-case').onclick = () => run(async () => {
     const input = byId('case-name');
-    if (!input.value.trim()) { input.focus(); throw new Error('Укажите название тест-кейса.'); }
-    const {data} = await request('/api/cases/save', {name:input.value});
+    const name = input.value.trim();
+    if (!name) { input.focus(); throw new Error('Укажите название тест-кейса.'); }
+    const {data} = await request('/api/cases/save', {name});
     input.value = '';
-    await loadCases(data.id);
-    pollRecording();
-    showNotice('Тест-кейс сохранён.');
+    recording = null;
+    await refreshWorkspace();
+    await selectCase(data.id);
+    showNotice('Сохранено «' + data.name + '».');
 });
 byId('run-case').onclick = () => run(async () => {
-    const id = casesSelect.value;
+    const id = selectedCase;
+    if (!id) return;
     showNotice('Выполняю тест-кейс…');
     const {data} = await request('/api/cases/' + encodeURIComponent(id) + '/run', {});
-    await loadCases(id);
-    caseDetails(data, cases.find(item => item.id === id));
+    await refreshWorkspace();
+    await selectCase(id,data);
     showNotice('');
 });
 
+const caseDialog = byId('case-dialog');
+const renameName = byId('rename-name');
+const batchTargets = byId('batch-targets');
+const caseDialogError = byId('case-dialog-error');
+let dialogCase;
+let batchMode;
+
+function openCaseDialog(batch) {
+    dialogCase = currentCase();
+    if (!dialogCase) return;
+    batchMode = batch;
+    byId('case-dialog-title').textContent = batch ? dialogCase.name : 'Переименовать тест-кейс';
+    byId('case-dialog-submit').textContent = batch ? 'Запустить одновременно' : 'Сохранить имя';
+    byId('rename-label').hidden = batch;
+    renameName.required = !batch;
+    renameName.value = dialogCase.name;
+    batchTargets.replaceChildren(...(batch ? readyAgents().map(agent => {
+        const label = document.createElement('label');
+        const checkbox = document.createElement('input');
+        checkbox.type = 'checkbox';
+        checkbox.value = agent.id;
+        label.append(checkbox,' ' + agent.name);
+        return label;
+    }) : []));
+    caseDialogError.hidden = true;
+    caseDialog.showModal();
+    if (!batch) renameName.select();
+}
+
+byId('batch-case').onclick = () => openCaseDialog(true);
+byId('rename-case').onclick = () => openCaseDialog(false);
+byId('case-dialog-cancel').onclick = () => caseDialog.close();
+byId('case-form').onsubmit = event => {
+    event.preventDefault();
+    const id = dialogCase.id;
+    const path = '/api/cases/' + encodeURIComponent(id);
+    const targets = [...batchTargets.querySelectorAll('input:checked')].map(input => input.value);
+    const name = renameName.value.trim();
+    if ((batchMode && targets.length < 2) || (!batchMode && !name)) {
+        caseDialogError.textContent = batchMode ? 'Выберите хотя бы две вкладки.' : 'Укажите название.';
+        caseDialogError.hidden = false;
+        return;
+    }
+    caseDialog.close();
+    if (!batchMode) {
+        run(async () => {
+            await request(path, {name}, session, 'PATCH');
+            await refreshWorkspace();
+            await selectCase(id);
+            showNotice('Имя сохранено.');
+        });
+        return;
+    }
+    run(async () => {
+        showNotice('Запуск во вкладках: ' + targets.length);
+        const results = await Promise.allSettled(targets.map(target => request(path + '/run', {}, target)));
+        await refreshWorkspace();
+        const ownIndex = targets.indexOf(session);
+        const own = results[ownIndex];
+        if (selectedCase === id) await selectCase(id,own?.status === 'fulfilled' ? own.value.data : undefined);
+        const passed = results.filter(result => result.status === 'fulfilled' && result.value.data.ok).length;
+        const blocked = results.filter(result => result.status === 'rejected').length;
+        showNotice('Пройдено ' + passed + ' из ' + targets.length + (blocked ? ' · Не запущено ' + blocked : ''),
+            passed !== targets.length);
+    });
+};
 
 byId('address-form').onsubmit = event => {
     event.preventDefault();
@@ -712,6 +1079,7 @@ function connectionText() {
         '',
         'GET ' + endpoint('/api/observe') + ' — получить свежий DOM.',
         'POST ' + endpoint('/api/act') + ' — выполнить действие. Для клика передай action="click", snapshot_id и element из свежего DOM.',
+        'GET ' + endpoint('/api/tabs') + ' — вкладки сайта в этой сессии. POST ' + endpoint('/api/tabs/{id}/select') + ' — выбрать вкладку.',
         'GET ' + endpoint('/api/cases') + ' — список тест-кейсов.',
         'POST ' + endpoint('/api/cases/{case_id}/run') + ' — прогнать тест-кейс с телом {}.',
         'GET ' + endpoint('/api/trace') + ' — журнал действий.',
@@ -742,24 +1110,8 @@ copyConnection.onclick = async () => {
 
 async function startWorkspace() {
     try {
-        const {data} = await request('/api/sessions');
-        sessionTabs.replaceChildren(...data.map(item => {
-            const tab = document.createElement('a');
-            tab.textContent = item.name;
-            tab.href = '/' + sessionQuery(item.id);
-            tab.title = item.name;
-            if (item.id === session) tab.setAttribute('aria-current','page');
-            return tab;
-        }));
-        byId('close-session').hidden = session === 'main';
-        const active = data.find(item => item.id === session);
-        if (!active) { location.href = '/'; return; }
-        activeSessionName = active.name;
-        const activeTab = sessionTabs.querySelector('[aria-current=page]');
-        activeTab.scrollIntoView({block:'nearest',inline:'nearest'});
-        copyConnection.disabled = false;
-        await loadCases();
-        pollRecording();
+        await refreshWorkspace();
+        pollWorkspace();
     } catch (error) {
         showNotice(error.message, true);
     }
@@ -767,6 +1119,7 @@ async function startWorkspace() {
 startWorkspace();
 
 document.addEventListener('visibilitychange', poll);
+document.addEventListener('visibilitychange', pollWorkspace);
 poll();
 togglePreview();
 function showSidebar(visible) {

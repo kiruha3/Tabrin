@@ -77,6 +77,11 @@ class PagePreview:
         except BrowserError:
             pass
 
+    async def set_page(self, page):
+        async with self.lifecycle:
+            await self.stop()
+            self.page = page
+
     async def expire(self):
         while True:
             await asyncio.sleep(.2)
