@@ -1,8 +1,10 @@
 import asyncio
 import os
+import re
 from collections import deque
 from collections import Counter
 from contextlib import asynccontextmanager
+from hashlib import sha256
 from itertools import count
 from pathlib import Path
 from time import perf_counter, time
@@ -14,14 +16,17 @@ from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, JSONResponse, Response
 from playwright.async_api import Error as BrowserError, async_playwright
 from playwright.async_api import TimeoutError as BrowserTimeout
-from pydantic import BaseModel, ConfigDict, Field
-from cases import TARGET_ACTIONS, CaseStore, case_urls, new_messages, page_state, sensitive_url, state_key, target_key, target_state
-from files import FILE_ID, downloads_in, file_path, register_upload, save_download
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from case_reports import report_html, set_report_html
+from case_transfer import TRANSFER_FORMAT, CaseBundle, CaseSet, case_contents, exported_case, import_bundle
+from cases import TARGET_ACTIONS, CaseStore, case_urls, new_messages, page_state, sensitive_data, sensitive_step, sensitive_url, state_key, target_key, target_state
+from files import FILE_ID, case_file_bindings, downloads_in, file_path, file_reference, register_upload, save_download
 from preview import PagePreview
 
 
 ROOT = Path(__file__).resolve().parent
 DOM_SCRIPT = (ROOT / 'dom.js').read_text(encoding='utf-8')
+DOCUMENT_STATUS_SCRIPT = "() => performance.getEntriesByType('navigation')[0]?.responseStatus"
 ARTICLE_SCRIPT = (ROOT / 'article.js').read_text(encoding='utf-8')
 POINTER_SCRIPT = (ROOT / 'pointer.js').read_text(encoding='utf-8')
 PORT = int(os.getenv('AGENT_BROWSER_PORT', '8091'))
@@ -33,11 +38,69 @@ BROWSER_OPTIONS = dict(viewport={'width': 1100, 'height': 820}, accept_downloads
 def origin(url):
     try:
         parts = urlsplit(url)
-        if parts.scheme in {'http', 'https'} and parts.hostname and not (parts.username or parts.password):
-            return (parts.scheme, parts.hostname, parts.port or (443 if parts.scheme == 'https' else 80))
+        host = parts.hostname
+        if parts.scheme in {'http', 'https'} and host and parts.username is None and parts.password is None:
+            if not host.isascii():
+                host = host.encode('idna').decode('ascii')
+            port = parts.port
+            if port != 0:
+                return (parts.scheme, host, port if port is not None else (443 if parts.scheme == 'https' else 80))
     except ValueError:
         return None
     return None
+
+
+TABRIN_ORIGIN = origin(BASE_URL)
+
+
+def configured_origin(url):
+    value = url.strip()
+    if '://' not in value:
+        value = 'https://' + value
+    address = origin(value)
+    if address is None or any(character.isspace() or character == '\\' for character in address[1]):
+        raise HTTPException(422, 'Введите адрес сайта с http:// или https://.')
+    if address == TABRIN_ORIGIN:
+        raise HTTPException(422, 'Демостраница Tabrin уже доступна.')
+    return address
+
+
+def origin_url(address):
+    scheme, host, port = address
+    if ':' in host:
+        host = f'[{host}]'
+    suffix = '' if port == (443 if scheme == 'https' else 80) else f':{port}'
+    return f'{scheme}://{host}{suffix}'
+
+
+class SiteSettings:
+    def __init__(self, origins):
+        self.origins = set(origins) - {TABRIN_ORIGIN}
+        self.restricted = True
+
+    def allows(self, url):
+        address = origin(url)
+        if address == TABRIN_ORIGIN:
+            return urlsplit(url).path == '/demo'
+        return address is not None and (not self.restricted or address in self.origins)
+
+    def snapshot(self):
+        return {'restricted': self.restricted, 'origins': sorted(map(origin_url, self.origins)),
+                'demo_url': BASE_URL + '/demo'}
+
+
+class SiteSettingsChange(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+
+    restricted: bool | None = None
+    add: str | None = Field(default=None, min_length=1, max_length=2048)
+    remove: str | None = Field(default=None, min_length=1, max_length=2048)
+
+
+class NavigationAddress(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+
+    url: str = Field(min_length=1, max_length=2048)
 
 
 class Point(BaseModel):
@@ -61,9 +124,16 @@ class Action(BaseModel):
 
 
 class ActionError(Exception):
-    def __init__(self, code, message):
+    def __init__(self, code, message, http_status=None):
         self.code = code
         self.message = message
+        self.http_status = http_status
+
+    def result(self):
+        error = {'code': self.code, 'message': self.message}
+        if self.http_status is not None:
+            error['http_status'] = self.http_status
+        return {'ok': False, 'error': error}
 
 
 class Name(BaseModel):
@@ -76,6 +146,20 @@ class RecordingName(BaseModel):
     model_config = ConfigDict(extra='forbid', str_strip_whitespace=True)
 
     name: str | None = Field(default=None, min_length=1, max_length=100)
+
+
+class RunOptions(BaseModel):
+    model_config = ConfigDict(extra='forbid', str_strip_whitespace=True)
+    stand: str | None = Field(default=None, max_length=160)
+    role: str | None = Field(default=None, max_length=80)
+
+
+class RunAssessment(BaseModel):
+    model_config = ConfigDict(extra='forbid', str_strip_whitespace=True)
+    actor: Literal['agent', 'human']
+    verdict: Literal['ok', 'not_ok', 'blocked', 'review']
+    reason: str = Field(min_length=1, max_length=2000)
+    step: int = Field(ge=1)
 
 
 class Control(BaseModel):
@@ -123,7 +207,15 @@ ARTICLE_ERRORS = {
 }
 
 
-TRACE_ERRORS = {*TARGET_ERRORS, *ARTICLE_ERRORS, 'origin_not_allowed', 'navigation_failed',
+ACCESS_ERRORS = {
+    401: ('site_sign_in_required', 'Сайт требует входа (HTTP 401).'),
+    403: ('site_access_denied', 'Сайт отказал в доступе (HTTP 403).'),
+    429: ('site_rate_limited', 'Сайт ограничил частоту запросов (HTTP 429).'),
+}
+ACCESS_STATUSES = list(ACCESS_ERRORS)
+
+TRACE_ERRORS = {*TARGET_ERRORS, *ARTICLE_ERRORS, *(code for code, _ in ACCESS_ERRORS.values()),
+                'origin_not_allowed', 'navigation_failed',
                 'unknown_element', 'missing_value', 'missing_key', 'action_failed', 'human_control',
                 'file_unavailable', 'history_empty'}
 
@@ -156,6 +248,8 @@ class Activity:
             event.update(status=outcome['status'], duration_ms=round((perf_counter() - started) * 1000, 1))
             if outcome.get('error'):
                 event['error'] = outcome['error']
+            if outcome.get('http_status') is not None:
+                event['http_status'] = outcome['http_status']
             self.revision += 1
 
 
@@ -163,8 +257,11 @@ def trace_result(event, result):
     if result.get('ok'):
         event.update(status='ok', error='snapshot_unavailable' if result.get('snapshot_error') else None)
         return
-    code = result.get('error', {}).get('code')
+    error = result.get('error', {})
+    code = error.get('code')
     event.update(status='error', error=code if code in TRACE_ERRORS else 'action_failed')
+    if code in TRACE_ERRORS and error.get('http_status') in ACCESS_ERRORS:
+        event['http_status'] = error['http_status']
 
 
 class AgentBrowser:
@@ -172,11 +269,14 @@ class AgentBrowser:
         self.page = page
         self.context = page.context
         self.tabs = {}
+        self.denied_pages = {}
+        self.dirty_access = set()
         self.pending_tab = None
         self.chooser = None
         self.files_root = None
+        self.case_store = None
         self.download_tasks = set()
-        self.allowed_origins = allowed_origins
+        self.site_settings = allowed_origins if isinstance(allowed_origins, SiteSettings) else SiteSettings(allowed_origins)
         self.headed = headed
         self.control_owner = 'agent'
         self.lock = asyncio.Lock()
@@ -189,6 +289,7 @@ class AgentBrowser:
         self.snapshot = None
         self.recording = None
         self.running_case = None
+        self.running_set = None
         self.name = 'Основная'
         self.session_id = 'main'
         self.activity = Activity()
@@ -202,6 +303,8 @@ class AgentBrowser:
             nonlocal ready
             if frame is not None and frame != page.main_frame:
                 return
+            if page in self.denied_pages:
+                self.dirty_access.add(page)
             if page == self.page and self.preview is not None:
                 self.preview.invalidate()
                 self.chooser = None
@@ -215,6 +318,10 @@ class AgentBrowser:
 
         def closed():
             self.tabs.pop(tab_id, None)
+            self.denied_pages.pop(page, None)
+            self.dirty_access.discard(page)
+            if self.page == page:
+                self.recording = None
             self.activity.revision += 1
 
         page.on('filechooser', lambda chooser: self.capture_chooser(page, chooser))
@@ -223,6 +330,39 @@ class AgentBrowser:
         page.on('framenavigated', loaded)
         page.on('close', closed)
         loaded()
+
+    def access_error(self):
+        status = self.denied_pages.get(self.page)
+        if status is not None:
+            return ActionError(*ACCESS_ERRORS[status], status)
+
+    def update_document_access(self, status):
+        if not status:
+            return
+        if status not in ACCESS_ERRORS:
+            if self.denied_pages.pop(self.page, None) is not None:
+                self.activity.revision += 1
+        elif self.denied_pages.get(self.page) != status:
+            self.denied_pages[self.page] = status
+            self.activity.revision += 1
+
+    def check_document_access(self, status):
+        self.update_document_access(status)
+        if denied := self.access_error():
+            raise denied
+
+    async def refresh_document_access(self):
+        if self.page not in self.dirty_access:
+            return
+        self.dirty_access.discard(self.page)
+        try:
+            status = await self.page.evaluate(DOCUMENT_STATUS_SCRIPT)
+        except BrowserError:
+            if not self.page.is_closed():
+                self.dirty_access.add(self.page)
+            return
+        if self.page not in self.dirty_access:
+            self.update_document_access(status)
 
     def capture_chooser(self, page, chooser):
         if page == self.page and self.allows(page.url):
@@ -253,9 +393,7 @@ class AgentBrowser:
             self.activity.revision += 1
 
     def allows(self, url):
-        return origin(url) in self.allowed_origins and (
-            origin(url) != origin(BASE_URL) or urlsplit(url).path == '/demo'
-        )
+        return self.site_settings.allows(url)
 
     def tab_list(self):
         return [{'id': tab_id, 'url': '' if page.url == 'about:blank' or sensitive_url(page.url) else page.url,
@@ -310,6 +448,8 @@ class AgentBrowser:
             await self.page.bring_to_front()
         if self.control_owner != owner:
             await self.invalidate_snapshot()
+            if owner == 'agent':
+                await self.refresh_document_access()
             self.control_owner = owner
             if owner == 'human' and self.recording is not None:
                 self.recording['error'] = 'После ручного управления начните новую запись.'
@@ -391,10 +531,13 @@ class AgentBrowser:
         await self.close()
         for attempt in range(3):
             try:
+                self.dirty_access.discard(self.page)
                 bundle = await self.page.evaluate_handle(
-                    DOM_SCRIPT, {'query': query, 'offset': offset, 'limit': limit, 'target': target})
+                    DOM_SCRIPT, {'query': query, 'offset': offset, 'limit': limit, 'target': target,
+                                 'accessStatuses': ACCESS_STATUSES})
                 try:
                     state = await bundle.evaluate('result => result.snapshot')
+                    self.check_document_access(state.pop('http_status', None))
                     self.targets = await bundle.get_property('targets')
                 finally:
                     await bundle.dispose()
@@ -449,6 +592,10 @@ class AgentBrowser:
             state = target_state(item)
             if action.action == 'click' and state:
                 step['before']['target_state'] = state
+        if action.action == 'upload' and self.files_root is not None and action.file_id:
+            fixture = file_path(self.files_root / 'uploads', action.file_id)
+            if fixture is not None:
+                step['file'] = file_reference(fixture)
         if action.action == 'press':
             focused = before['focused']
             if focused is not None and (
@@ -493,29 +640,44 @@ class AgentBrowser:
             return await self.act(action)
         started = perf_counter()
         step = None
-        try:
-            step = await self.recording_step(action)
-        except BrowserError:
-            pass
+        if self.access_error() is None:
+            try:
+                step = await self.recording_step(action)
+            except (BrowserError, OSError):
+                pass
         result = await self.act(action)
         if not result['ok']:
-            recording['error'] = 'Шаг завершился ошибкой. Начните запись заново.'
+            recording['error'] = 'Шаг завершился ошибкой. Предыдущие шаги сохранены в черновике.'
         elif step is None or len(recording['steps']) >= 200:
-            recording['error'] = 'Шаг нельзя надёжно записать. Начните новую запись.'
+            recording['error'] = 'Шаг нельзя надёжно записать. Предыдущие шаги сохранены в черновике.'
         else:
             try:
                 after = await self.recording_effect(step, result)
             except BrowserError:
                 after = None
             if after is None:
-                recording['error'] = 'Контрольное состояние недоступно для записи. Начните новую запись.'
+                recording['error'] = 'Контрольное состояние недоступно. Предыдущие шаги сохранены в черновике.'
             else:
                 step['after'] = after
-                recording['steps'].append(step)
+                try:
+                    if sensitive_step(step):
+                        raise ValueError('Конфиденциальное действие исключено из черновика.')
+                    recorded = [*recording['steps'], step]
+                    page_title = result.get('snapshot', {}).get('title')
+                    if self.case_store is not None:
+                        self.case_store.save_draft({**recording, 'steps': recorded, 'page_title': page_title})
+                    recording['steps'] = recorded
+                    recording['page_title'] = page_title
+                except ValueError:
+                    recording['error'] = 'Конфиденциальное действие исключено из черновика.'
+                except OSError:
+                    recording['error'] = 'Не удалось сохранить шаг на диске. Предыдущие шаги доступны в черновике.'
         result['elapsed_ms'] = round((perf_counter() - started) * 1000, 1)
         return result
 
     async def read_article(self, snapshot_id, offset, limit):
+        if denied := self.access_error():
+            return denied.result()
         error = 'stale_snapshot'
         if self.targets is not None and snapshot_id == self.snapshot_id:
             try:
@@ -531,10 +693,15 @@ class AgentBrowser:
 
     async def navigate(self, url):
         if not url or not self.allows(url):
-            raise ActionError('origin_not_allowed', 'Укажите URL из разрешённых для этой сессии сайтов.')
+            message = ('Во встроенном браузере доступна демостраница Tabrin.' if origin(url) == TABRIN_ORIGIN else
+                       'Этот адрес вне списка сессии. Проверьте адрес или добавьте сайт через кнопку «Сайты».')
+            raise ActionError('origin_not_allowed', message)
         try:
             self.chooser = None
-            await self.page.goto(url, wait_until='commit', timeout=10000)
+            response = await self.page.goto(url, wait_until='commit', timeout=10000)
+            if response is not None:
+                self.dirty_access.discard(self.page)
+                self.check_document_access(response.status)
             await self.wait_for_document()
         except BrowserError as exc:
             raise ActionError('navigation_failed', 'Переход не завершился. Проверьте адрес и доступность страницы.') from exc
@@ -552,6 +719,9 @@ class AgentBrowser:
         response = await self.page.go_back(wait_until='commit', timeout=10000)
         if response is None and self.page.url == before:
             raise ActionError('history_empty', 'Нет предыдущей страницы.')
+        if response is not None:
+            self.dirty_access.discard(self.page)
+            self.check_document_access(response.status)
         await self.wait_for_document()
 
     async def use_target(self, action):
@@ -641,6 +811,10 @@ class AgentBrowser:
             if action.action == 'navigate':
                 await self.navigate(action.url)
             else:
+                if self.page in self.dirty_access:
+                    await self.refresh_document_access()
+                if denied := self.access_error():
+                    raise denied
                 if self.targets is None or action.snapshot_id != self.snapshot_id:
                     raise ActionError('stale_snapshot', 'Снимок устарел. Повторите выбор по новому снимку.')
                 if not await self.targets.evaluate('targets => targets.isCurrent()'):
@@ -661,24 +835,23 @@ class AgentBrowser:
                     await self.page.evaluate('pixels => window.scrollBy({top:pixels,behavior:"instant"})', action.pixels)
             result['ok'] = True
         except ActionError as exc:
-            result['error'] = {'code': exc.code, 'message': exc.message}
+            result = exc.result()
         except BrowserError:
             result['error'] = {'code': 'action_failed', 'message': 'Браузер не подтвердил действие. Сверьте результат и новый снимок перед повтором.'}
-        try:
-            result['snapshot'] = await self.observe()
-        except BrowserError:
-            result['snapshot_error'] = 'Страница обновляется. Запросите observe отдельно.'
+        if result.get('error', {}).get('http_status') is None:
+            try:
+                result['snapshot'] = await self.observe()
+            except ActionError as exc:
+                result = exc.result()
+            except BrowserError:
+                result['snapshot_error'] = 'Страница обновляется. Запросите observe отдельно.'
         result['elapsed_ms'] = round((perf_counter() - started) * 1000, 1)
         return result
 
 
-async def prepare_context(context, allowed, headed):
+async def prepare_context(context, site_settings, headed):
     async def route_request(route):
-        url = route.request.url
-        permitted = origin(url) in allowed
-        if origin(url) == origin(BASE_URL):
-            permitted = urlsplit(url).path == '/demo'
-        await (route.continue_() if permitted else route.abort())
+        await (route.continue_() if site_settings.allows(route.request.url) else route.abort())
 
     await context.route('**/*', route_request)
     if headed:
@@ -702,8 +875,8 @@ async def close_browser(browser):
 
 @asynccontextmanager
 async def lifespan(app):
-    allowed = {origin(BASE_URL)}
-    allowed.update(filter(None, (origin(value.strip()) for value in os.getenv('AGENT_BROWSER_ORIGINS', '').split(','))))
+    defaults = frozenset(filter(None, (origin(value.strip()) for value in os.getenv('AGENT_BROWSER_ORIGINS', '').split(','))))
+    site_settings = SiteSettings(defaults)
     headed = os.getenv('AGENT_BROWSER_HEADED') == '1'
     async with async_playwright() as playwright:
         runtime = Path(os.getenv('AGENT_BROWSER_RUNTIME', str(ROOT / '.tmp')))
@@ -712,21 +885,23 @@ async def lifespan(app):
             str(runtime / 'browser-profile'), headless=not headed, **BROWSER_OPTIONS,
             executable_path=playwright.chromium.executable_path, args=['--disable-crash-reporter'],
         )
-        await prepare_context(context, allowed, headed)
+        await prepare_context(context, site_settings, headed)
         if os.getenv('AGENT_BROWSER_KEEP_COOKIES') != '1':
             await context.clear_cookies()
         page = await context.new_page()
         for previous in list(context.pages):
             if previous != page:
                 await previous.close()
-        browser = attach_browser(page, allowed, headed)
+        browser = attach_browser(page, site_settings, headed)
         browser.files_root = runtime / 'files'
         app.state.browser = browser
         app.state.sessions = {'main': browser}
         app.state.chromium = playwright.chromium
         app.state.extra_browser = None
         app.state.sessions_lock = asyncio.Lock()
+        app.state.default_origins = defaults
         app.state.case_store = CaseStore(runtime / 'cases.json')
+        browser.case_store = app.state.case_store
         try:
             yield
         finally:
@@ -787,6 +962,44 @@ def browser_scope(request):
     return browser, browser.activity
 
 
+@app.get('/api/site-settings')
+async def get_site_settings(request: Request):
+    browser, _ = browser_scope(request)
+    return browser.site_settings.snapshot()
+
+
+@app.patch('/api/site-settings')
+async def change_site_settings(request: Request, change: SiteSettingsChange):
+    browser, _ = browser_scope(request)
+    added = configured_origin(change.add) if change.add is not None else None
+    removed = configured_origin(change.remove) if change.remove is not None else None
+    if browser.running_case is not None:
+        raise HTTPException(409, 'Дождитесь окончания прогона.')
+    async with browser.lock:
+        await browser.sync_tabs()
+        settings = browser.site_settings
+        previous = settings.origins, settings.restricted
+        settings.origins = settings.origins.copy()
+        if removed is not None:
+            settings.origins.discard(removed)
+        if added is not None:
+            settings.origins.add(added)
+        if change.restricted is not None:
+            settings.restricted = change.restricted
+        if not browser.page.is_closed() and browser.page.url != 'about:blank' and not browser.allows(browser.page.url):
+            try:
+                await browser.invalidate_snapshot()
+                browser.snapshot = None
+                await browser.navigate(BASE_URL + '/demo')
+            except (ActionError, BrowserError) as error:
+                settings.origins, settings.restricted = previous
+                raise HTTPException(503, 'Не удалось переключиться на демостраницу. Настройки не изменены.') from error
+            if browser.recording is not None:
+                browser.recording['error'] = 'После смены страницы начните новую запись.'
+        browser.activity.revision += 1
+        return settings.snapshot()
+
+
 @app.get('/api/sessions')
 async def list_sessions():
     return [{'id': b.session_id, 'name': b.name} for b in app.state.sessions.values()]
@@ -804,11 +1017,13 @@ async def create_session(body: Name):
                 args=['--disable-crash-reporter'],
             )
         main = app.state.browser
+        site_settings = SiteSettings(app.state.default_origins)
         context = await app.state.extra_browser.new_context(**BROWSER_OPTIONS)
         try:
-            await prepare_context(context, main.allowed_origins, main.headed)
-            browser = attach_browser(await context.new_page(), main.allowed_origins, main.headed)
+            await prepare_context(context, site_settings, main.headed)
+            browser = attach_browser(await context.new_page(), site_settings, main.headed)
             browser.files_root = main.files_root
+            browser.case_store = main.case_store
         except BaseException:
             await context.close()
             raise
@@ -838,15 +1053,44 @@ async def delete_session(session: str):
 def recording_status(browser):
     recording = browser.recording
     return None if recording is None else {
-        'name': recording.get('name'), 'steps': len(recording['steps']), 'error': recording.get('error')
+        'id': recording.get('id'), 'name': recording.get('name'), 'steps': len(recording['steps']), 'error': recording.get('error')
     }
+
+
+def draft_checkpoint(draft):
+    return draft['steps'][-1]['after'] if draft['steps'] else {'url': draft['start_url'], 'dialog': None}
+
+
+def active_draft(draft_id):
+    return next((browser for browser in app.state.sessions.values() if browser.recording and
+                 browser.recording['id'] == draft_id and not browser.recording.get('error')), None)
+
+
+def get_draft_or_404(draft_id):
+    store = app.state.case_store
+    draft = store.drafts.get(draft_id)
+    if draft is None or draft_id in store.cases:
+        raise HTTPException(404, 'Черновик не найден.')
+    return draft
+
+
+def clear_recording(draft_id):
+    for browser in app.state.sessions.values():
+        if browser.recording and browser.recording['id'] == draft_id:
+            browser.recording = None
 
 
 @app.get('/api/workspace')
 async def case_workspace():
-    return {'cases': app.state.case_store.catalog(), 'sessions': [
+    store = app.state.case_store
+    drafts = sorted(store.drafts.values(), key=lambda draft: draft['updated_at'], reverse=True)
+    return {'cases': store.catalog(), 'drafts': [
+        {'id': draft['id'], 'name': draft['name'], 'start_url': draft['start_url'], 'steps': len(draft['steps']),
+         'active_session': active.session_id if (active := active_draft(draft['id'])) else None}
+        for draft in drafts if draft['id'] not in store.cases
+    ], 'sets': list(store.sets.values()), 'sessions': [
         {'id': browser.session_id, 'name': browser.name, 'owner': browser.control_owner,
-         'recording': recording_status(browser), 'running_case': browser.running_case}
+         'recording': recording_status(browser), 'running_case': browser.running_case, 'running_set': browser.running_set}
         for browser in app.state.sessions.values()
     ]}
 
@@ -869,10 +1113,19 @@ async def begin_recording(request: Request, body: RecordingName | None = None):
     async with browser.lock:
         if browser.control_owner == 'human' or browser.recording is not None:
             raise HTTPException(409, 'Верните управление агенту или завершите текущую запись.')
-        state = await browser.observe()
+        try:
+            state = await browser.observe()
+        except ActionError as exc:
+            return JSONResponse(exc.result(), status_code=409)
         if sensitive_url(state['url']):
             raise HTTPException(409, 'Запись недоступна на странице с конфиденциальным URL.')
-        browser.recording = {'start_url': state['url'], 'steps': [], 'name': body.name if body else None}
+        recording = {'id': uuid4().hex[:12], 'start_url': state['url'], 'steps': [],
+                     'name': body.name if body and body.name else 'Черновик', 'author': browser.name,
+                     'page_title': state.get('title')}
+        try:
+            browser.recording = app.state.case_store.save_draft(recording).copy()
+        except ValueError as error:
+            raise HTTPException(422, str(error)) from error
         return {'recording': recording_status(browser), 'snapshot': state}
 
 
@@ -880,6 +1133,8 @@ async def begin_recording(request: Request, body: RecordingName | None = None):
 async def cancel_recording(request: Request):
     browser, _ = browser_scope(request)
     async with browser.lock:
+        if browser.recording is not None:
+            app.state.case_store.remove_draft(browser.recording['id'])
         browser.recording = None
     return {'ok': True}
 
@@ -897,12 +1152,119 @@ async def save_case(request: Request, body: Name):
         return case
 
 
+@app.get('/api/drafts/{draft_id}')
+async def get_draft(draft_id: str):
+    draft = get_draft_or_404(draft_id)
+    return {**draft, 'resume_url': draft_checkpoint(draft)['url']}
+
+
+@app.post('/api/drafts/{draft_id}/resume')
+async def resume_draft(draft_id: str, request: Request):
+    browser, _ = browser_scope(request)
+    async with browser.lock:
+        if browser.control_owner == 'human' or (browser.recording and browser.recording['id'] != draft_id):
+            raise HTTPException(409, 'Верните управление агенту и завершите текущую запись.')
+        draft = get_draft_or_404(draft_id)
+        holder = active_draft(draft_id)
+        if holder is not None and holder != browser:
+            raise HTTPException(409, 'Черновик уже записывается в другой сессии.')
+        checkpoint = draft_checkpoint(draft)
+        try:
+            await browser.sync_tabs()
+            if browser.page.is_closed():
+                raise HTTPException(409, 'Откройте браузерную сессию для продолжения.')
+            if browser.page.url != checkpoint['url']:
+                await browser.navigate(checkpoint['url'])
+            state = await browser.observe()
+        except ActionError as error:
+            raise HTTPException(409, error.message) from error
+        if not matches_location(state, checkpoint) or (draft.get('page_title') and state['title'] != draft['page_title']):
+            raise HTTPException(409, 'Откройте нужную страницу, войдите при необходимости и восстановите её состояние.')
+        if get_draft_or_404(draft_id) is not draft:
+            raise HTTPException(409, 'Черновик обновился. Откройте его снова.')
+        holder = active_draft(draft_id)
+        if holder is not None and holder != browser:
+            raise HTTPException(409, 'Черновик уже записывается в другой сессии.')
+        clear_recording(draft_id)
+        browser.recording = draft.copy()
+        return {'recording': recording_status(browser), 'snapshot': state}
+
+
+@app.post('/api/drafts/{draft_id}/save', status_code=201)
+async def save_draft_as_case(draft_id: str, request: Request, body: RecordingName | None = None):
+    browser, _ = browser_scope(request)
+    async with browser.lock:
+        store = app.state.case_store
+        if draft_id in store.cases:
+            return store.cases[draft_id]
+        draft = get_draft_or_404(draft_id)
+        holder = active_draft(draft_id)
+        if holder is not None and holder != browser:
+            raise HTTPException(409, 'Черновик записывается в другой сессии.')
+        if not draft['steps']:
+            raise HTTPException(409, 'Запишите хотя бы одно действие.')
+        name = body.name if body and body.name else draft['name']
+        case = store.add(name, draft, draft['author'])
+        clear_recording(draft_id)
+        return case
+
+
+@app.delete('/api/drafts/{draft_id}')
+async def delete_draft(draft_id: str, request: Request):
+    browser, _ = browser_scope(request)
+    async with browser.lock:
+        holder = active_draft(draft_id)
+        if holder is not None and holder != browser:
+            raise HTTPException(409, 'Черновик записывается в другой сессии.')
+        app.state.case_store.remove_draft(draft_id)
+        clear_recording(draft_id)
+        return {'ok': True}
+
+
+@app.get('/api/cases/export')
+async def export_cases(request: Request, case_id: list[str] | None = Query(None), set_id: str | None = None):
+    browser, _ = browser_scope(request)
+    store = app.state.case_store
+    selected_set = get_set_or_404(set_id) if set_id is not None else None
+    keys = selected_set['case_ids'] if selected_set else (list(dict.fromkeys(case_id)) if case_id else list(store.cases))
+    if not keys:
+        raise HTTPException(409, 'В списке пока нет тест-кейсов.')
+    if any(key not in store.cases for key in keys):
+        raise HTTPException(404, 'Один из тест-кейсов не найден.')
+    try:
+        cases = [exported_case(store.cases[key], browser.files_root / 'uploads') for key in keys]
+    except (ValueError, KeyError) as error:
+        raise HTTPException(422, 'Проверьте тестовые файлы и конфиденциальные данные в выбранных кейсах.') from error
+    bundle = {'format': TRANSFER_FORMAT, 'version': 1, 'demo_url': BASE_URL + '/demo', 'cases': cases}
+    if selected_set:
+        bundle['case_set'] = {key: selected_set[key] for key in ('name', 'case_ids')}
+    return JSONResponse(bundle, headers={'Content-Disposition': 'attachment; filename="tabrin-cases.json"'})
+
+
+@app.post('/api/cases/import')
+async def import_cases(request: Request):
+    content = bytearray()
+    async for chunk in request.stream():
+        content.extend(chunk)
+        if len(content) > 50 * 1024 * 1024:
+            raise HTTPException(413, 'Файл кейсов превышает 50 МБ.')
+    try:
+        bundle = CaseBundle.model_validate_json(content)
+    except ValidationError as error:
+        raise HTTPException(422, 'Файл содержит неподдерживаемые кейсы, поля или конфиденциальные данные.') from error
+    return import_bundle(app.state.case_store, bundle, BASE_URL + '/demo')
+
+
 @app.get('/api/cases/{case_id}')
 async def get_case(case_id: str, request: Request):
     browser, _ = browser_scope(request)
     details = app.state.case_store.details(case_id, browser.session_id)
     if details is None:
         raise HTTPException(404, 'Тест-кейс не найден.')
+    if browser.files_root is not None:
+        _, missing = case_file_bindings(details['steps'], browser.files_root / 'uploads')
+        if missing:
+            details['missing_files'] = missing
     return details
 
 
@@ -950,12 +1312,12 @@ async def replay_step(browser, step):
     if not matches_location(snapshot, expected_before) or (
         'target_state' in expected_before and before.get('target_state') != expected_before['target_state']
     ):
-        return {'ok': False, 'reason': 'Исходная страница, диалог, фокус или состояние элемента отличаются.',
+        return {'ok': False, 'verdict': 'blocked', 'reason': 'Исходная страница, диалог, фокус или состояние элемента отличаются.',
                 'before': before, 'after': before}
     if key and snapshot['total'] != 1:
         reason = ('Страница ещё загружается, цель пока не появилась.' if snapshot.get('loading') and not snapshot['total']
                   else 'Цель отсутствует или неоднозначна.')
-        return {'ok': False, 'reason': reason, 'before': before, 'after': before}
+        return {'ok': False, 'verdict': 'blocked', 'reason': reason, 'before': before, 'after': before}
     action = Action(**data, snapshot_id=snapshot['snapshot_id'], element=snapshot['elements'][0]['id'] if key else None)
     async with browser.activity.record(action.action, action.element, action.snapshot_id) as event:
         result = await browser.act(action)
@@ -974,67 +1336,300 @@ async def replay_step(browser, step):
                                 ('focused' in expected_after and expected_after['focused'] != expected_before.get('focused')) or
                                 ('target_state' in expected_after and
                                  expected_after['target_state'] != expected_before.get('target_state')))
-                return {'ok': True, 'verified': verified}
+                return {'ok': True, 'verified': verified, 'verdict': 'ok' if verified else 'review',
+                        'before': before, 'after': after}
             if result['ok'] and after_snapshot and sensitive_url(after_snapshot['url']):
                 break
             if result['ok'] and attempt < attempts - 1:
                 await asyncio.sleep(.2)
-                after_snapshot = await browser.observe()
+                try:
+                    after_snapshot = await browser.observe()
+                except ActionError as exc:
+                    result = exc.result()
+                    break
         if result['ok']:
             event.update(status='error', error='expectation_failed')
         else:
             trace_result(event, result)
-        return {'ok': False, 'reason': result.get('error', {}).get('message', 'Результат отличается от сохранённого.'),
-                'before': before, 'after': after}
+        error = result.get('error', {})
+        failed = {'ok': False, 'verdict': 'not_ok' if result['ok'] else 'blocked',
+                  'reason': error.get('message', 'Результат отличается от сохранённого.'),
+                  'before': before, 'after': after}
+        if error.get('http_status') is not None:
+            failed['error'] = error
+        return failed
+
+
+def evidence_path(run_id, name):
+    if not re.fullmatch(r'[0-9a-f]{12}', run_id) or not re.fullmatch(r'[1-9][0-9]{0,2}-(before|after)\.jpg', name):
+        return None
+    path = app.state.case_store.path.parent / 'case-evidence' / run_id / name
+    return path if path.is_file() else None
+
+
+async def capture_evidence(browser, folder, index, side):
+    page = browser.page
+    if page.is_closed() or not browser.allows(page.url) or sensitive_url(page.url):
+        return None
+    if re.search(r'/(?:login|signin|sign-in|authenticate|oauth)(?:[./?#]|$)', urlsplit(page.url).path, re.I):
+        return None
+    name = f'{index}-{side}.jpg'
+    try:
+        if sensitive_data(await page.evaluate("() => document.body?.innerText.slice(0, 250000) || ''")):
+            return None
+        folder.mkdir(parents=True, exist_ok=True)
+        mask = page.locator('input:not([type=button],[type=submit],[type=checkbox],[type=radio]),textarea,[contenteditable=true],iframe')
+        await page.screenshot(path=str(folder / name), type='jpeg', quality=65, timeout=2500, mask=[mask], mask_color='#e2e8e4')
+        return name
+    except (BrowserError, OSError):
+        return None
 
 
 @app.post('/api/cases/{case_id}/run')
-async def run_case(case_id: str, request: Request):
+async def run_case(case_id: str, request: Request, body: RunOptions | None = None):
     browser, activity = browser_scope(request)
+    return await execute_case(case_id, browser, activity, body)
+
+
+async def execute_case(case_id, browser, activity, body, set_run_id=None):
     store = app.state.case_store
     case = store.cases.get(case_id)
     if case is None:
         raise HTTPException(404, 'Тест-кейс не найден.')
-    if any(sensitive_url(url) for url in case_urls(case)):
-        raise HTTPException(409, 'Запишите кейс заново со страницы без конфиденциального URL.')
-    if browser.running_case is not None:
+    if (sensitive_data(case['name']) or any(sensitive_url(url) for url in case_urls(case)) or
+            any(sensitive_step(step) for step in case['steps'])):
+        raise HTTPException(409, 'Запишите кейс заново без конфиденциальных данных.')
+    roles = body.model_dump() if body else {}
+    if sensitive_data(roles):
+        raise HTTPException(422, 'В названии стенда или роли есть конфиденциальные данные.')
+    if browser.running_case is not None or (browser.running_set and browser.running_set['id'] != set_run_id):
         raise HTTPException(409, 'Во вкладке уже идёт прогон.')
     async with browser.lock:
+        if browser.running_case is not None or (browser.running_set and browser.running_set['id'] != set_run_id):
+            raise HTTPException(409, 'Во вкладке уже идёт прогон.')
         if browser.control_owner == 'human' or browser.recording is not None:
             raise HTTPException(409, 'Для прогона завершите запись и верните управление агенту.')
+        bindings, missing = case_file_bindings(case['steps'], browser.files_root / 'uploads')
         browser.running_case = {'id': case_id, 'name': case['name'], 'step': 0, 'total': len(case['steps'])}
         try:
+            start = perf_counter()
+            started_ms = round(time() * 1000)
             results = []
             run_id = uuid4().hex[:12]
+            folder = store.path.parent / 'case-evidence' / run_id
+            previous_files = {file['id'] for file in downloads_in(browser.downloads)}
+            artifacts = []
             async with activity.record('replay') as event:
                 try:
+                    if missing:
+                        raise ActionError('file_unavailable', 'Загрузите тестовые файлы: ' + ', '.join(missing) + '.')
                     await browser.navigate(case['start_url'])
                     for index, step in enumerate(case['steps'], 1):
                         browser.running_case['step'] = index
+                        if step['action'] == 'upload':
+                            step = {**step, 'file_id': bindings[step['file_id']]}
+                        before = await capture_evidence(browser, folder, index, 'before')
                         result = await replay_step(browser, step)
+                        after = await capture_evidence(browser, folder, index, 'after')
+                        result['frames'] = {key: value for key, value in (('before', before), ('after', after)) if value}
+                        for side in ('before', 'after'):
+                            if sensitive_data(result.get(side)):
+                                result[side] = None
+                        if browser.download_tasks:
+                            await asyncio.wait(tuple(browser.download_tasks), timeout=3)
+                        for file in downloads_in(browser.downloads):
+                            if file['id'] not in previous_files and not sensitive_data(file['name']):
+                                previous_files.add(file['id'])
+                                artifacts.append({**file, 'step': index,
+                                    'url': f"/api/cases/{case_id}/runs/{run_id}/files/{file['id']}"})
                         results.append({'index': index, **result})
                         if not result['ok']:
                             break
                 except (ActionError, BrowserError) as error:
-                    results.append({'index': len(results) + 1, 'ok': False,
-                                    'reason': getattr(error, 'message', 'Страница стала недоступна.')})
+                    failed = {'index': len(results) + 1, 'ok': False, 'verdict': 'blocked',
+                              'reason': getattr(error, 'message', 'Страница стала недоступна.')}
+                    if isinstance(error, ActionError):
+                        failed['error'] = error.result()['error']
+                    results.append(failed)
                 ok = len(results) == len(case['steps']) and all(step['ok'] for step in results)
-                run = {'id': run_id, 'at': int(time()), 'ok': ok, 'steps': results,
+                verdict = ('ok' if any(step.get('verified') for step in results) else 'review') if ok else results[-1]['verdict']
+                stand = origin(case['start_url'])
+                run = {'id': run_id, 'at': started_ms // 1000, 'started_ms': started_ms, 'ok': ok, 'steps': results,
+                       'verdict': verdict, 'duration_ms': round((perf_counter() - start) * 1000),
+                       'stand': roles.get('stand') or (origin_url(stand) if stand is not None else None), 'role': roles.get('role'),
+                       'revision': sha256(case_contents(case).encode('utf-8')).hexdigest()[:12],
+                       'case': {key: case[key] for key in ('id', 'name', 'start_url', 'steps')},
+                       'artifacts': artifacts,
                        'session_id': browser.session_id, 'session_name': browser.name}
-                if not ok and not browser.page.is_closed() and not sensitive_url(browser.page.url):
-                    folder = store.path.parent / 'case-artifacts'
-                    folder.mkdir(exist_ok=True)
-                    try:
-                        await browser.page.screenshot(path=str(folder / f'{run_id}.jpg'), type='jpeg', quality=78, timeout=3000)
-                    except BrowserError:
-                        pass
-                    else:
-                        run['screenshot'] = f'/api/case-artifacts/{run_id}'
+                if not ok and (failure_frame := results[-1].get('frames', {}).get('after')):
+                    run['screenshot'] = f'/api/case-evidence/{run_id}/{failure_frame}'
                 store.remember(case_id, browser.session_id, run)
-                event.update(status='ok' if ok else 'error', error=None if ok else 'case_failed')
+                if results and results[-1].get('error'):
+                    trace_result(event, results[-1])
+                else:
+                    event.update(status='ok' if ok else 'error', error=None if ok else 'case_failed')
             return run
         finally:
             browser.running_case = None
+
+
+def get_run_or_404(case_id, run_id):
+    store = app.state.case_store
+    run = store.run_details(case_id, run_id)
+    if run is None:
+        raise HTTPException(404, 'Прогон не найден.')
+    return run
+
+
+@app.get('/api/cases/{case_id}/runs')
+async def list_case_runs(case_id: str):
+    history = app.state.case_store.history(case_id)
+    if history is None:
+        raise HTTPException(404, 'Тест-кейс не найден.')
+    return {'runs': history}
+
+
+@app.get('/api/cases/{case_id}/runs/{run_id}')
+async def case_run_details(case_id: str, run_id: str):
+    return get_run_or_404(case_id, run_id)
+
+
+@app.patch('/api/cases/{case_id}/runs/{run_id}/assessment')
+async def case_run_assessment(case_id: str, run_id: str, body: RunAssessment):
+    run = get_run_or_404(case_id, run_id)
+    if sensitive_data(body.reason) or not any(step['index'] == body.step for step in run['steps']):
+        raise HTTPException(422, 'Укажите шаг прогона и пояснение без конфиденциальных данных.')
+    return app.state.case_store.assess(case_id, run_id, body.actor, body.model_dump(exclude={'actor'}))
+
+
+@app.get('/api/cases/{case_id}/runs/{run_id}/report')
+async def case_run_report(case_id: str, run_id: str, format: Literal['html', 'json', 'pdf'] = 'html'):
+    run = get_run_or_404(case_id, run_id)
+    case = app.state.case_store.cases[case_id]
+    filename = 'tabrin-run-' + run_id
+    if format == 'json':
+        return JSONResponse(run, headers={'Content-Disposition': f'attachment; filename="{filename}.json"'})
+    document = report_html(case, run, evidence_path)
+    if format == 'html':
+        return Response(document, media_type='text/html', headers={'Content-Security-Policy': "default-src 'none'; img-src data:; style-src 'unsafe-inline'"})
+    return await pdf_report(document, filename)
+
+
+async def pdf_report(document, filename):
+    chromium = app.state.chromium
+    browser = await chromium.launch(headless=True, executable_path=chromium.executable_path, args=['--disable-crash-reporter'])
+    try:
+        page = await browser.new_page()
+        await page.set_content(document, wait_until='load')
+        pdf = await page.pdf(prefer_css_page_size=True, print_background=True)
+    finally:
+        await browser.close()
+    return Response(pdf, media_type='application/pdf', headers={'Content-Disposition': f'attachment; filename="{filename}.pdf"'})
+
+
+def get_set_or_404(set_id):
+    item = app.state.case_store.sets.get(set_id)
+    if item is None:
+        raise HTTPException(404, 'Набор не найден.')
+    return item
+
+
+def save_case_set(body, set_id=None):
+    store = app.state.case_store
+    if any(key not in store.cases for key in body.case_ids):
+        raise HTTPException(404, 'Один из тест-кейсов не найден.')
+    return store.save_set(body.name, body.case_ids, set_id)
+
+
+@app.post('/api/case-sets', status_code=201)
+async def create_case_set(body: CaseSet):
+    return save_case_set(body)
+
+
+@app.patch('/api/case-sets/{set_id}')
+async def update_case_set(set_id: str, body: CaseSet):
+    get_set_or_404(set_id)
+    return save_case_set(body, set_id)
+
+
+@app.get('/api/case-sets/{set_id}/runs')
+async def list_set_runs(set_id: str):
+    get_set_or_404(set_id)
+    return {'runs': app.state.case_store.set_runs(set_id)}
+
+
+@app.post('/api/case-sets/{set_id}/run')
+async def run_case_set(set_id: str, request: Request, body: RunOptions | None = None):
+    item = get_set_or_404(set_id)
+    browser, activity = browser_scope(request)
+    if browser.running_set or browser.running_case or browser.recording or browser.control_owner != 'agent':
+        raise HTTPException(409, 'Выберите свободную сессию под управлением агента.')
+    store = app.state.case_store
+    previous = store.set_runs(set_id)
+    previous_states = {case['case_id']: case['verdict'] for case in previous[0]['cases']} if previous else {}
+    started_ms = round(time() * 1000)
+    started = perf_counter()
+    run = {'id': uuid4().hex[:12], 'set_id': set_id, 'name': item['name'], 'at': started_ms // 1000,
+           'started_ms': started_ms, 'verdict': 'review', 'duration_ms': 0, 'cases': []}
+    browser.running_set = {'id': run['id'], 'name': item['name'], 'total': len(item['case_ids']), 'index': 0}
+    try:
+        for index, key in enumerate(item['case_ids'], 1):
+            browser.running_set['index'] = index
+            name = store.cases[key]['name']
+            try:
+                result = await execute_case(key, browser, activity, body, run['id'])
+                entry = {'run_id': result['id'], 'verdict': result['verdict'], 'duration_ms': result['duration_ms']}
+            except HTTPException as error:
+                entry = {'verdict': 'blocked', 'reason': error.detail, 'duration_ms': 0}
+            run['cases'].append(dict(entry, case_id=key, name=name, previous_verdict=previous_states.get(key)))
+        outcomes = {case['verdict'] for case in run['cases']}
+        run['verdict'] = next((state for state in ('not_ok', 'blocked', 'review') if state in outcomes), 'ok')
+        return run
+    finally:
+        run['duration_ms'] = round((perf_counter() - started) * 1000)
+        browser.running_set = None
+        store.remember_set_run(set_id, run)
+
+
+@app.get('/api/case-sets/{set_id}/runs/{run_id}/report')
+async def case_set_report(set_id: str, run_id: str, format: Literal['html', 'json', 'pdf'] = 'html'):
+    get_set_or_404(set_id)
+    store = app.state.case_store
+    run = store.set_run(set_id, run_id)
+    if run is None:
+        raise HTTPException(404, 'Прогон набора не найден.')
+    cases = [(entry, store.run_details(entry['case_id'], entry['run_id']) if entry.get('run_id') else None)
+             for entry in run['cases']]
+    filename = 'tabrin-set-run-' + run_id
+    if format == 'json':
+        return JSONResponse({**run, 'details': [detail for _, detail in cases if detail]},
+                            headers={'Content-Disposition': f'attachment; filename="{filename}.json"'})
+    document = set_report_html(run, cases, evidence_path)
+    if format == 'html':
+        return Response(document, media_type='text/html', headers={'Content-Security-Policy': "default-src 'none'; img-src data:; style-src 'unsafe-inline'"})
+    return await pdf_report(document, filename)
+
+
+@app.get('/api/cases/{case_id}/runs/{run_id}/files/{file_id}')
+async def case_run_file(case_id: str, run_id: str, file_id: str):
+    run = get_run_or_404(case_id, run_id)
+    if not re.fullmatch(r'main|[0-9a-f]{12}', run.get('session_id', '')) or not any(
+        item['id'] == file_id for item in run.get('artifacts', [])
+    ):
+        raise HTTPException(404, 'Файл прогона не найден.')
+    folder = app.state.case_store.path.parent / 'files' / 'downloads' / run['session_id']
+    path = file_path(folder, file_id)
+    if path is None:
+        raise HTTPException(404, 'Файл прогона не найден.')
+    return FileResponse(path, filename=path.name, media_type='application/octet-stream')
+
+
+@app.get('/api/case-evidence/{run_id}/{name}')
+async def case_evidence(run_id: str, name: str):
+    path = evidence_path(run_id, name)
+    if path is None:
+        raise HTTPException(404, 'Кадр прогона не найден.')
+    return FileResponse(path, media_type='image/jpeg', headers={'X-Content-Type-Options': 'nosniff'})
 
 
 @app.get('/api/case-artifacts/{run_id}')
@@ -1050,14 +1645,20 @@ async def case_artifact(run_id: str):
 @app.get('/api/trace')
 async def trace(request: Request, revision: int | None = Query(None, ge=0)):
     browser, activity = browser_scope(request)
-    if isinstance(browser, AgentBrowser) and not browser.lock.locked() and (browser.pending_tab or browser.page.is_closed()):
+    if isinstance(browser, AgentBrowser) and not browser.lock.locked() and (
+        browser.pending_tab or browser.page.is_closed() or browser.page in browser.dirty_access
+    ):
         async with browser.lock:
             await browser.sync_tabs()
+            await browser.refresh_document_access()
     if revision == activity.revision:
         return Response(status_code=204)
+    denied = browser.access_error() if isinstance(browser, AgentBrowser) else None
     return {'revision': activity.revision, 'events': list(activity.events),
             'control': {'owner': browser.control_owner, 'headed': browser.headed},
             'tabs': browser.tab_list() if isinstance(browser, AgentBrowser) else [],
+            'site_settings_available': isinstance(browser, AgentBrowser),
+            'access_error': denied.result()['error'] if denied else None,
             'file_picker': isinstance(browser, AgentBrowser) and browser.control_owner == 'human' and browser.chooser is not None,
             'page_url': browser.page.url if browser.page.url != 'about:blank' else ''}
 
@@ -1186,6 +1787,25 @@ async def preview_input(request: Request, command: PreviewInput):
             return JSONResponse(BROWSER_CLOSED, status_code=409)
 
 
+@app.post('/api/preview/navigate')
+async def preview_navigate(request: Request, address: NavigationAddress):
+    browser, activity = browser_scope(request)
+    async with browser.lock:
+        await browser.sync_tabs()
+        if browser.page.is_closed():
+            return BROWSER_CLOSED
+        if browser.control_owner != 'human':
+            return ActionError('agent_control', 'Сначала возьмите управление.').result()
+        async with activity.record('navigate') as event:
+            try:
+                await browser.navigate(address.url)
+                result = {'ok': True}
+            except ActionError as error:
+                result = error.result()
+            trace_result(event, result)
+            return result
+
+
 @app.post('/api/preview/viewport')
 async def preview_viewport(request: Request, viewport: Viewport):
     browser, activity = browser_scope(request)
@@ -1211,6 +1831,10 @@ async def observe(request: Request, query: str = Query('', max_length=160), offs
         async with activity.record('observe') as event:
             try:
                 result = await browser.observe(query, offset, limit)
+            except ActionError as exc:
+                denied = exc.result()
+                trace_result(event, denied)
+                return JSONResponse(denied, status_code=409)
             except BrowserError:
                 event.update(status='error', error='navigation_failed')
                 return JSONResponse({'detail': 'Страница обновляется. Повторите наблюдение.'}, status_code=503)

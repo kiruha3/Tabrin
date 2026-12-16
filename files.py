@@ -1,4 +1,5 @@
 import re
+from hashlib import sha256
 from pathlib import PureWindowsPath
 from uuid import uuid4
 
@@ -25,6 +26,37 @@ def file_path(folder, file_id):
 
 def file_info(path):
     return {'id': path.parent.name, 'name': path.name, 'bytes': path.stat().st_size}
+
+
+def file_reference(path):
+    digest = sha256()
+    with path.open('rb') as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b''):
+            digest.update(chunk)
+    return {'name': path.name, 'bytes': path.stat().st_size, 'sha256': digest.hexdigest()}
+
+
+def case_file_bindings(steps, uploads):
+    bindings = {}
+    missing = []
+    for step in steps:
+        if step['action'] != 'upload' or step['file_id'] in bindings:
+            continue
+        file_id = step['file_id']
+        path = file_path(uploads, file_id)
+        reference = step.get('file')
+        if reference is not None and (path is None or file_reference(path) != reference):
+            path = next((candidate for directory in uploads.iterdir()
+                         if (candidate := file_path(uploads, directory.name)) is not None
+                         and candidate.name == reference['name'] and candidate.stat().st_size == reference['bytes']
+                         and file_reference(candidate) == reference), None) if uploads.is_dir() else None
+        if path is None:
+            name = reference['name'] if reference else file_id
+            if name not in missing:
+                missing.append(name)
+        else:
+            bindings[file_id] = path.parent.name
+    return bindings, missing
 
 
 async def register_upload(request, folder, name):

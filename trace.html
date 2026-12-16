@@ -60,6 +60,7 @@ overflow-wrap:anywhere;line-height:1.35}
 .workspace ol{padding-left:22px}.viewport-actions details[open]{flex-basis:100%}.workspace summary{cursor:pointer}.workspace details{margin-top:10px}
 .case-state{margin:8px 0;font-size:13px;overflow-wrap:anywhere}.case-state dt{font-weight:650}.case-state dd{margin:0 0 6px}
 .notice-error{color:#8a3525}.viewport-actions details{font-size:13px}.viewport-actions details div{display:flex;gap:6px;flex-wrap:wrap;margin-top:6px}
+.site-access{margin:0 0 12px;padding:8px 12px;border:1px solid #e8c4bb;border-radius:8px;background:#fff3ef;color:#8a3525}
 .layout{display:grid;grid-template-columns:minmax(0,1fr) clamp(248px,19vw,286px);gap:12px;align-items:start}
 .preview-toolbar{display:flex;flex-wrap:wrap;justify-content:space-between;gap:8px;align-items:center;margin-bottom:10px}
 .viewport-actions{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
@@ -79,20 +80,55 @@ border:1px solid var(--line);border-radius:6px 0 0 0;background:#fff;color:var(-
 .journal th:nth-child(2){width:66px}.journal th:last-child{width:59px}
 .journal td:last-child{white-space:nowrap}
 
-:is(#session-dialog,#connection-dialog,#case-dialog){width:min(380px,calc(100% - 24px));border:1px solid var(--line);border-radius:14px;
+:is(#session-dialog,#connection-dialog,#case-dialog,#sites-dialog){width:min(380px,calc(100% - 24px));border:1px solid var(--line);border-radius:14px;
 padding:20px;background:#fff;color:var(--text);box-shadow:0 12px 40px #172b2c26}
-:is(#session-dialog,#connection-dialog,#case-dialog)::backdrop{background:#172b2c66}
-:is(#session-dialog,#connection-dialog,#case-dialog) h2{font-size:20px;margin:0 0 12px}
+:is(#session-dialog,#connection-dialog,#case-dialog,#sites-dialog)::backdrop{background:#172b2c66}
+:is(#session-dialog,#connection-dialog,#case-dialog,#sites-dialog) h2{font-size:20px;margin:0 0 12px}
 #session-dialog label{display:grid;gap:6px}
-#session-dialog input,#case-dialog input[type=text],:is(#session-dialog,#connection-dialog,#case-dialog) button{font:inherit;border:1px solid var(--line);border-radius:8px;
+#session-dialog input,#case-dialog input[type=text],#sites-form input,:is(#session-dialog,#connection-dialog,#case-dialog,#sites-dialog) button{font:inherit;border:1px solid var(--line);border-radius:8px;
 padding:7px 10px;background:white;color:var(--text)}
-:is(#session-dialog,#connection-dialog,#case-dialog) .dialog-actions{display:flex;justify-content:flex-end;gap:8px;margin-top:14px}
+:is(#session-dialog,#connection-dialog,#case-dialog,#sites-dialog) .dialog-actions{display:flex;justify-content:flex-end;gap:8px;margin-top:14px}
 #session-dialog #session-submit{background:var(--green);color:white;cursor:pointer}
 #session-dialog :disabled{opacity:.55}
 #connection-dialog{width:min(560px,calc(100% - 24px))}
 #connection-dialog p{margin:0 0 10px}
 #connection-text{display:block;width:100%;height:min(38vh,300px);resize:vertical;border:1px solid var(--line);
 border-radius:8px;padding:8px;font:12px/1.5 ui-monospace,monospace;color:var(--text);background:#f4f7f4}
+#sites-dialog{width:min(530px,calc(100% - 24px))}#sites-dialog button{cursor:pointer}
+#sites-dialog button:disabled{opacity:.5;cursor:default}#sites-controls{border:0;margin:0;padding:0;min-width:0}
+#sites-controls .site-toggle{display:flex;gap:8px;align-items:center;font-weight:600}
+#sites-limit{accent-color:var(--green);width:16px;height:16px;margin:0}
+#sites-dialog p{margin:8px 0;font-size:13px}#sites-dialog .notice-error{color:#8a3525}
+#sites-list{list-style:none;margin:12px 0;padding:0;max-height:min(230px,30vh);overflow:auto;border-block:1px solid var(--line)}
+#sites-list li{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 0;overflow-wrap:anywhere}
+#sites-list li+li{border-top:1px solid var(--line)}#sites-list button{font-size:13px;flex:none}
+#sites-form{display:flex;gap:8px}#sites-form input{flex:1;min-width:0}
+:is(#draft-dialog,#export-dialog,#sets-dialog){width:min(560px,calc(100% - 24px));border:1px solid var(--line);border-radius:14px;padding:20px;background:white;color:var(--text)}
+:is(#draft-dialog,#export-dialog,#sets-dialog)::backdrop{background:#172b2c66}
+:is(#draft-dialog,#export-dialog,#sets-dialog) h2{margin:0 0 10px;font-size:20px;overflow-wrap:anywhere}
+:is(#draft-dialog,#export-dialog,#sets-dialog) :is(button,input,select){font:inherit;border:1px solid var(--line);border-radius:8px;padding:6px 9px;background:white;color:var(--text)}
+:is(#draft-dialog,#export-dialog,#sets-dialog) button{cursor:pointer}
+:is(#draft-dialog,#export-dialog,#sets-dialog) button:disabled{opacity:.5;cursor:default}
+#draft-urls,#draft-steps,#export-options{font-size:13px;overflow-wrap:anywhere}
+#draft-steps,#export-options{max-height:30vh;overflow:auto}#export-options label{display:block;margin:6px 0}
+#drafts-section{margin:12px 0}#case-file-note{font-size:13px;overflow-wrap:anywhere}
+#run-dialog{width:min(980px,calc(100% - 24px));max-height:92vh;border:1px solid var(--line);border-radius:14px;padding:18px;background:white;color:var(--text)}
+#run-dialog::backdrop{background:#172b2c66}#run-dialog header{align-items:center}#run-dialog h2{margin:0;font-size:21px}
+#run-dialog h3{margin:14px 0 6px;font-size:15px}#run-dialog p{margin:6px 0;overflow-wrap:anywhere}
+#run-dialog :is(button,select,textarea){font:inherit;border:1px solid var(--line);border-radius:8px;background:white;color:var(--text);padding:6px 9px}
+#run-dialog button{cursor:pointer}#run-dialog button:disabled{opacity:.55;cursor:default}
+.run-toolbar{display:flex;flex-wrap:wrap;gap:8px;margin:12px 0}.run-toolbar label{display:grid;gap:4px;font-size:13px}
+.run-frames{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}.run-frames figure{margin:0;padding:8px;border:1px solid var(--line);border-radius:8px;min-width:0}
+.run-frames img{display:block;width:100%;margin-top:5px;border:1px solid var(--line);border-radius:4px}
+.run-frames figcaption,.run-meta{font-size:13px;overflow-wrap:anywhere}.run-verdict{font-weight:650}
+.run-verdict[data-state=ok]{color:var(--green)}.run-verdict[data-state=not_ok]{color:#8a3525}.run-verdict[data-state=blocked],.run-verdict[data-state=review]{color:#785000}
+:is(#report-preview,#set-report-preview) iframe{width:100%;height:280px;border:1px solid var(--line);border-radius:8px}
+#sets-dialog label{display:grid;gap:4px;margin:6px 0;font-size:13px}
+#sets-dialog input,#sets-dialog select{width:100%;min-width:0}
+#set-order,#set-outcomes{max-height:28vh;overflow:auto;overflow-wrap:anywhere;padding-left:22px;font-size:13px}
+#set-order li+li,#set-outcomes li+li{margin-top:5px}#set-order button{font-size:12px;padding:2px 6px;margin-left:4px}
+#assessment-form{display:grid;gap:6px;max-width:480px;margin:8px 0}#assessment-form textarea{min-height:56px}
+@media(max-width:600px){.run-frames{grid-template-columns:1fr}}
 @media(max-width:560px){header{flex-direction:column;gap:5px}}
 @media(max-width:850px){.layout{grid-template-columns:1fr}.browser-bar{grid-template-columns:1fr}.journal{max-height:50vh}main{padding:20px 12px}}
 </style>
@@ -113,12 +149,14 @@ border-radius:8px;padding:8px;font:12px/1.5 ui-monospace,monospace;color:var(--t
         <form class="address-row" id="address-form">
             <input id="address" type="text" inputmode="url" aria-label="Адрес сайта" placeholder="Адрес сайта" spellcheck="false">
             <button type="submit" id="go">Перейти</button>
+            <button type="button" id="open-sites" aria-haspopup="dialog" hidden>Сайты</button>
         </form>
         <div id="control" class="control" hidden>
             <p id="owner" role="status"></p>
             <button id="handoff" type="button">Взять управление</button>
         </div>
     </div>
+    <p id="site-access" class="site-access" role="alert" hidden></p>
     <details id="file-panel" class="transfer">
         <summary id="file-summary">Файлы</summary>
         <label>Добавить тестовый файл <input id="local-file" type="file"></label>
@@ -153,17 +191,30 @@ border-radius:8px;padding:8px;font:12px/1.5 ui-monospace,monospace;color:var(--t
             <input id="case-name" maxlength="100" placeholder="Название тест-кейса" aria-label="Название тест-кейса">
             <button type="button" id="record">Начать запись</button>
             <button type="button" id="save-case" hidden disabled>Сохранить</button>
-            <button type="button" id="cancel-record" hidden>Отменить запись</button>
+            <button type="button" id="cancel-record" hidden>Удалить черновик</button>
         </div>
         <p id="record-status" class="status" role="status" hidden></p>
         <ul id="case-activity" class="case-activity" aria-label="Работа агентов" hidden></ul>
+        <details id="drafts-section" open hidden>
+            <summary>Черновики</summary>
+            <ul id="drafts-list" class="case-list" aria-label="Черновики"></ul>
+        </details>
+        <div id="case-transfer" class="case-buttons" hidden>
+            <button type="button" id="import-cases">Импорт</button>
+            <button type="button" id="export-cases">Экспорт набора</button>
+            <button type="button" id="open-sets">Наборы</button>
+            <input id="import-file" type="file" accept=".json,application/json" hidden>
+        </div>
         <ul id="case-list" class="case-list" aria-label="Сохранённые тест-кейсы" hidden></ul>
         <p id="case-empty">Тест-кейсов пока нет.</p>
         <div id="case-buttons" class="case-buttons" hidden>
             <button type="button" id="run-case" disabled>Запустить</button>
             <button type="button" id="batch-case" disabled>В нескольких вкладках</button>
             <button type="button" id="rename-case" disabled>Переименовать</button>
+            <button type="button" id="export-case" hidden>Экспорт кейса</button>
+            <button type="button" id="open-run-history" hidden>История прогонов</button>
         </div>
+        <p id="case-file-note" role="status" hidden></p>
         <ul id="case-outcomes" class="case-outcomes" aria-label="Результаты по вкладкам" hidden></ul>
         <p id="case-notice" role="status" hidden></p>
         <details id="case-result" hidden open>
@@ -179,6 +230,95 @@ border-radius:8px;padding:8px;font:12px/1.5 ui-monospace,monospace;color:var(--t
     </aside>
     </div>
 </main>
+<dialog id="sets-dialog" aria-labelledby="sets-dialog-title">
+    <h2 id="sets-dialog-title">Наборы кейсов</h2>
+    <label>Набор<select id="active-set"></select></label>
+    <label>Название набора<input id="set-name" type="text" maxlength="100"></label>
+    <ol id="set-order" aria-label="Порядок запуска"></ol>
+    <label>Добавить кейс<select id="set-case-choice"></select></label>
+    <p id="set-notice" role="status" hidden></p>
+    <div class="case-buttons">
+        <button id="add-set-case" type="button">Добавить</button>
+        <button id="save-set" type="button">Сохранить набор</button>
+        <button id="run-set" type="button">Запустить по порядку</button>
+        <button id="export-set" type="button">Экспорт JSON</button>
+        <button id="close-sets" type="button">Закрыть</button>
+    </div>
+    <label id="set-run-label" hidden>Прогон набора<select id="set-run-choice"></select></label>
+    <ol id="set-outcomes" aria-label="Результаты набора" hidden></ol>
+    <div class="case-buttons"><button type="button" id="show-set-report" hidden>Сформировать отчёт</button></div>
+    <section id="set-report-preview" aria-label="Предпросмотр отчёта набора" hidden>
+        <iframe title="Отчёт набора" sandbox></iframe>
+        <div class="case-buttons"><a id="set-pdf">Скачать PDF</a><a id="set-json">Скачать JSON</a></div>
+    </section>
+</dialog>
+<dialog id="run-dialog" aria-labelledby="run-dialog-title">
+    <header><h2 id="run-dialog-title">Результаты прогона</h2><button id="close-run" type="button">Закрыть</button></header>
+    <div class="run-toolbar">
+        <label>Прогон<select id="run-history-select"></select></label>
+        <label>Сравнить прогоны<select id="compare-run-select"></select></label>
+        <label>Шаг<select id="run-step-select"></select></label>
+    </div>
+    <p id="run-meta" class="run-meta"></p>
+    <p id="run-dialog-error" class="notice-error" role="alert" hidden></p>
+    <div id="run-frames" class="run-frames"></div>
+    <dl id="run-observations" class="case-state"></dl>
+    <h3>Оценка агента</h3><p id="agent-assessment"></p>
+    <h3>Решение пользователя</h3><p id="human-assessment"></p>
+    <ul id="run-artifacts" aria-label="Файлы прогона" hidden></ul>
+    <details><summary>Добавить решение</summary>
+        <form id="assessment-form">
+            <select id="assessment-verdict" aria-label="Решение по шагу">
+                <option value="ok">OK</option><option value="not_ok">Не OK</option>
+                <option value="blocked">Заблокировано</option><option value="review">Требует проверки</option>
+            </select>
+            <textarea id="assessment-reason" maxlength="2000" placeholder="Пояснение" aria-label="Пояснение" required></textarea>
+            <button type="submit">Сохранить решение</button>
+        </form>
+    </details>
+    <div class="case-buttons"><button type="button" id="show-report">Сформировать отчёт</button></div>
+    <section id="report-preview" aria-label="Предпросмотр отчёта" hidden>
+        <iframe title="Предпросмотр отчёта" sandbox></iframe>
+        <div class="case-buttons"><a id="report-pdf">Скачать PDF</a><a id="report-json">Скачать JSON</a></div>
+    </section>
+</dialog>
+<dialog id="draft-dialog" aria-labelledby="draft-title">
+    <h2 id="draft-title">Черновик</h2>
+    <p id="draft-urls"></p>
+    <ol id="draft-steps" aria-label="Записанные шаги"></ol>
+    <p id="draft-error" class="notice-error" role="alert" hidden></p>
+    <div class="case-buttons">
+        <button type="button" id="resume-draft">Продолжить</button>
+        <button type="button" id="save-draft">Сохранить</button>
+        <button type="button" id="delete-draft">Удалить черновик</button>
+        <button type="button" id="close-draft">Закрыть</button>
+    </div>
+</dialog>
+<dialog id="export-dialog" aria-labelledby="export-title">
+    <form id="export-form">
+        <h2 id="export-title">Экспорт набора</h2>
+        <div id="export-options"></div>
+        <p id="export-error" class="notice-error" role="alert" hidden></p>
+        <div class="case-buttons">
+            <button type="submit">Скачать JSON</button>
+            <button type="button" id="close-export">Закрыть</button>
+        </div>
+    </form>
+</dialog>
+<dialog id="sites-dialog" aria-labelledby="sites-title">
+    <h2 id="sites-title">Сайты сессии</h2>
+    <fieldset id="sites-controls" disabled>
+        <label class="site-toggle"><input type="checkbox" id="sites-limit" aria-describedby="sites-scope">Ограничивать сайты списком</label>
+        <p id="sites-scope">Настройка действует на ручные переходы и действия агента в этой сессии.</p>
+        <ul id="sites-list" aria-label="Разрешённые сайты"></ul>
+        <form id="sites-form">
+            <input id="site-origin" type="text" inputmode="url" aria-label="Адрес разрешённого сайта" placeholder="https://example.org" maxlength="2048" required spellcheck="false">
+            <button type="submit">Добавить</button>
+        </form>
+    </fieldset>
+    <p id="sites-error" class="notice-error" role="alert" hidden></p>
+    <form method="dialog" class="dialog-actions"><button>Закрыть</button></form>
+</dialog>
 <dialog id="session-dialog" aria-labelledby="session-dialog-title">
     <form id="session-form">
         <h2 id="session-dialog-title">Новый агент</h2>
@@ -215,6 +355,10 @@ const sessionTabs = byId('session-tabs'), caseList = byId('case-list'), address 
 const sessionQuery = id => id === 'main' ? '' : '?session=' + encodeURIComponent(id);
 let recording = null;
 let cases = [];
+let drafts = [];
+let caseSets = [];
+let draftsKey;
+let caseTransferAvailable = false;
 let workspaceTimer;
 let workspacePending = false;
 let workspaceVersion = 0;
@@ -246,7 +390,7 @@ async function request(path, data, sessionId = session, method = data ? 'POST' :
     const response = await apiFetch(path, data ? {method,headers:{'Content-Type':'application/json'},
         body:JSON.stringify(data)} : {method}, sessionId);
     const result = await response.json();
-    if (!response.ok) throw new Error(result.detail || 'Команда недоступна.');
+    if (!response.ok) throw new Error(result.error?.message || result.detail || 'Команда недоступна.');
     return {data:result};
 }
 
@@ -270,8 +414,9 @@ const operations = {observe:'Получить DOM', navigate:'Перейти н�
     replay:'Прогнать тест-кейс', upload:'Загрузить файл'};
 const statuses = {running:'Выполняется', ok:'Готово', error:'Ошибка', cancelled:'Отменено'};
 const errors = {target_changed:'Цель изменилась', target_blocked:'Цель недоступна', blocked:'Цель перекрыта',
-    offscreen:'Цель вне экрана', stale_snapshot:'Снимок устарел', origin_not_allowed:'Адрес недоступен',
+    offscreen:'Цель вне экрана', stale_snapshot:'Снимок устарел', origin_not_allowed:'Сайт вне списка',
     navigation_failed:'Страница не открылась', unknown_element:'ID не найден', missing_value:'Нет значения',
+    site_sign_in_required:'Требуется вход', site_access_denied:'Сайт отказал в доступе', site_rate_limited:'Лимит запросов сайта',
     missing_key:'Нет клавиши', action_failed:'Команда не завершилась', expectation_failed:'Ожидание не выполнено', case_failed:'Прогон остановлен', article_ambiguous:'Несколько областей статьи',
     article_unavailable:'Статья недоступна', snapshot_unavailable:'Команда выполнена, снимок недоступен',
     file_unavailable:'Тестовый файл не найден'};
@@ -280,6 +425,7 @@ let revision;
 let timer;
 let pending = false;
 let owner = 'agent';
+let siteSettingsAvailable = false;
 let enabled = false;
 let frame = null;
 let latestId = 0;
@@ -401,7 +547,7 @@ function renderControl(control) {
     owner = control.owner;
     const human = owner === 'human';
     byId('owner').textContent = human ? 'Ручное управление' : 'Управляет агент';
-    byId('go').disabled = human;
+    byId('go').disabled = human && !siteSettingsAvailable;
     byId('handoff').textContent = human ? 'Вернуть агенту' : 'Взять управление';
     screen.classList.toggle('manual', human);
     updateResizeControls();
@@ -618,6 +764,12 @@ screen.addEventListener('paste', event => {
 });
 document.addEventListener('visibilitychange', pollPreview);
 
+function renderSiteAccess(error) {
+    const notice = byId('site-access');
+    notice.hidden = !error;
+    notice.textContent = error ? error.message + ' Действия агента на этой странице приостановлены.' : '';
+}
+
 function render(events) {
     const body = byId('events');
     body.replaceChildren(...events.slice().reverse().map(event => {
@@ -625,10 +777,12 @@ function render(events) {
         const result = errors[event.error] || statuses[event.status];
         const target = event.element ? ` · ${event.element}` : '';
         const cells = [operations[event.operation] + target,
-            result, event.duration_ms == null ? '—' : event.duration_ms + ' мс'];
+            event.http_status ? `HTTP ${event.http_status}` : result,
+            event.duration_ms == null ? '—' : event.duration_ms + ' мс'];
         cells.forEach(value => row.insertCell().textContent = value);
         row.cells[0].title = time.format(event.at) + (event.snapshot_id ? ' · снимок ' + event.snapshot_id : '');
         row.cells[1].className = event.status;
+        if (event.http_status) row.cells[1].title = result;
         row.cells[2].className = 'mono';
         return row;
     }));
@@ -648,7 +802,10 @@ async function poll() {
             const data = await response.json();
             revision = data.revision;
             render(data.events);
+            siteSettingsAvailable = data.site_settings_available === true;
+            byId('open-sites').hidden = !siteSettingsAvailable;
             renderControl(data.control);
+            renderSiteAccess(data.access_error);
             renderPageTabs(data.tabs || []);
             if (data.file_picker && !filePicker) filePanel.open = true;
             filePicker = !!data.file_picker;
@@ -685,6 +842,16 @@ function renderCaseControls() {
     byId('batch-case').disabled = busy || !selected || readyAgents().length < 2 || !!selectedDetails?.unavailable;
     byId('rename-case').hidden = !workspaceSupported;
     byId('rename-case').disabled = busy || !selected;
+    byId('case-transfer').hidden = !caseTransferAvailable;
+    byId('export-case').hidden = !caseTransferAvailable;
+    byId('export-case').disabled = busy || !selected || !!selectedDetails?.unavailable;
+    byId('export-cases').disabled = busy || !cases.length;
+    byId('open-run-history').hidden = !caseTransferAvailable;
+    byId('open-run-history').disabled = busy || !selected;
+    const fileNote = byId('case-file-note');
+    const missingFiles = selectedDetails?.missing_files || [];
+    fileNote.hidden = !missingFiles.length;
+    fileNote.textContent = missingFiles.length ? 'Загрузите в панели «Файлы»: ' + missingFiles.join(', ') : '';
     const status = byId('record-status');
     status.hidden = !recording;
     status.textContent = recording?.error || (recording ? 'Запись · шагов: ' + recording.steps : '');
@@ -753,7 +920,7 @@ function renderCatalog() {
         const passed = item.runs.filter(run => run.ok).length;
         const outcome = item.runs.length > 1 ? passed + ' из ' + item.runs.length + ' пройдено' :
             item.runs.length ? (passed ? 'Пройден' : 'Остановлен') : '';
-        const info = [item.author, item.steps + ' шаг.', outcome].filter(Boolean).join(' · ');
+        const info = [item.author, item.steps + ' шаг.', item.runs.length === 1 && verdicts[item.runs[0].verdict] || outcome].filter(Boolean).join(' · ');
         return {id:item.id,name:item.name,info};
     });
     const key = JSON.stringify([rows, selectedCase]);
@@ -788,6 +955,7 @@ function renderCaseActivity() {
             const status = item.recording.error ? 'Запись остановлена' : 'Запись · ' + item.recording.steps + ' шаг.';
             return [item.name + ' · ' + (item.recording.name || 'Без названия') + ' · ' + status];
         }
+        if (item.running_set) return [item.name + ' · ' + item.running_set.name + ' · Кейс ' + item.running_set.index + ' из ' + item.running_set.total];
         const run = item.running_case;
         if (!run) return [];
         const name = cases.find(entry => entry.id === run.id)?.name || run.name;
@@ -803,6 +971,26 @@ function renderCaseActivity() {
     section.hidden = !lines.length;
 }
 
+function renderDraftList() {
+    const key = JSON.stringify(drafts);
+    if (key === draftsKey) return;
+    draftsKey = key;
+    byId('drafts-section').hidden = !drafts.length;
+    byId('drafts-list').replaceChildren(...drafts.map(item => {
+        const row = document.createElement('li');
+        const button = document.createElement('button');
+        const title = document.createElement('span');
+        const summary = document.createElement('span');
+        button.type = 'button';
+        title.textContent = item.name;
+        summary.textContent = item.steps + ' шаг.' + (item.active_session ? ' · запись идёт' : '');
+        button.append(title, summary);
+        button.onclick = () => openDraft(item.id);
+        row.append(button);
+        return row;
+    }));
+}
+
 function renderCaseOutcomes() {
     const runs = currentCase()?.runs || [];
     const key = JSON.stringify(runs);
@@ -811,7 +999,7 @@ function renderCaseOutcomes() {
     const section = byId('case-outcomes');
     section.replaceChildren(...runs.slice().reverse().map(run => {
         const li = document.createElement('li');
-        li.textContent = (run.session_name || 'Сессия') + ' · ' + (run.ok ? 'Пройден' : 'Остановлен');
+        li.textContent = (run.session_name || 'Сессия') + ' · ' + (verdicts[run.verdict] || (run.ok ? 'Пройден' : 'Остановлен'));
         return li;
     }));
     section.hidden = !runs.length;
@@ -866,6 +1054,9 @@ async function refreshWorkspace() {
             if (version !== workspaceVersion) return;
             availableSessions = data.sessions;
             cases = data.cases;
+            caseTransferAvailable = Array.isArray(data.drafts);
+            drafts = data.drafts || [];
+            caseSets = data.sets || [];
         }
     }
     if (!workspaceSupported) {
@@ -885,6 +1076,7 @@ async function refreshWorkspace() {
     recording = active.recording;
     if (recording?.name && !byId('case-name').value) byId('case-name').value = recording.name;
     renderCatalog();
+    renderDraftList();
     renderCaseActivity();
     renderCaseOutcomes();
     if (!busy && selectedDetails) {
@@ -905,6 +1097,63 @@ async function pollWorkspace() {
         if (!document.hidden) workspaceTimer = setTimeout(pollWorkspace, 850);
     }
 }
+
+const sitesDialog = byId('sites-dialog');
+const sitesControls = byId('sites-controls');
+const sitesLimit = byId('sites-limit');
+const siteOrigin = byId('site-origin');
+let siteSettings;
+let sitesPending = false;
+
+function renderSiteSettings() {
+    sitesLimit.checked = siteSettings.restricted;
+    const demo = document.createElement('li');
+    demo.textContent = 'Демо Tabrin · ' + siteSettings.demo_url;
+    byId('sites-list').replaceChildren(demo, ...siteSettings.origins.map(url => {
+        const row = document.createElement('li');
+        const label = document.createElement('span');
+        label.textContent = url;
+        const remove = document.createElement('button');
+        remove.type = 'button';
+        remove.textContent = 'Удалить';
+        remove.setAttribute('aria-label', 'Удалить ' + url);
+        remove.onclick = () => updateSiteSettings({remove:url});
+        row.append(label, remove);
+        return row;
+    }));
+}
+
+async function updateSiteSettings(change) {
+    if (sitesPending) return;
+    sitesPending = true;
+    sitesControls.disabled = true;
+    const errorField = byId('sites-error');
+    errorField.hidden = true;
+    try {
+        const {data} = change ? await request('/api/site-settings', change, session, 'PATCH') : await request('/api/site-settings');
+        siteSettings = data;
+        if (change?.add) siteOrigin.value = '';
+        if (change) poll();
+    } catch (error) {
+        errorField.textContent = error.message;
+        errorField.hidden = false;
+    } finally {
+        if (siteSettings) renderSiteSettings();
+        sitesControls.disabled = !siteSettings;
+        sitesPending = false;
+    }
+}
+
+byId('open-sites').onclick = () => {
+    sitesDialog.showModal();
+    updateSiteSettings();
+};
+sitesLimit.onchange = () => updateSiteSettings({restricted:sitesLimit.checked});
+byId('sites-form').onsubmit = event => {
+    event.preventDefault();
+    const url = siteOrigin.value.trim();
+    if (url) updateSiteSettings({add:url});
+};
 
 const sessionDialog = byId('session-dialog');
 const sessionName = byId('session-name');
@@ -988,6 +1237,407 @@ byId('run-case').onclick = () => run(async () => {
     showNotice('');
 });
 
+const runDialog = byId('run-dialog');
+const runHistorySelect = byId('run-history-select');
+const compareRunSelect = byId('compare-run-select');
+const runStepSelect = byId('run-step-select');
+const verdicts = {ok:'OK', not_ok:'Не OK', blocked:'Заблокировано', review:'Требует проверки'};
+let runCaseId;
+let viewedRun;
+let comparedRun;
+let runViewVersion = 0;
+
+const runPath = id => '/api/cases/' + encodeURIComponent(runCaseId) + '/runs/' + encodeURIComponent(id);
+const runMeta = run => [new Date(run.at * 1000).toLocaleString('ru'),run.stand || 'Стенд не указан',
+    run.role || 'Роль не указана', run.revision && 'Редакция ' + run.revision].filter(Boolean).join(' · ');
+
+function runFrame(label, run, step, side) {
+    const figure = document.createElement('figure');
+    const caption = document.createElement('figcaption');
+    caption.textContent = label + ' · ' + runMeta(run);
+    figure.append(caption);
+    const frame = step?.frames?.[side];
+    if (frame) {
+        const link = document.createElement('a');
+        const image = document.createElement('img');
+        link.href = '/api/case-evidence/' + encodeURIComponent(run.id) + '/' + encodeURIComponent(frame);
+        link.target = '_blank'; link.rel = 'noopener';
+        image.src = link.href; image.alt = label + ' · шаг ' + step.index;
+        link.append(image); figure.append(link);
+    } else {
+        const missing = document.createElement('p');
+        missing.textContent = 'Кадр отсутствует';
+        figure.append(missing);
+    }
+    return figure;
+}
+
+function showRunStep() {
+    const index = Number(runStepSelect.value);
+    const step = viewedRun.steps.find(item => item.index === index);
+    const expected = (viewedRun.case?.steps || selectedDetails?.steps || [])[index - 1]?.after;
+    const previous = comparedRun?.steps.find(item => item.index === index);
+    byId('run-frames').replaceChildren(
+        comparedRun ? runFrame('Предыдущий результат', comparedRun, previous, 'after') : runFrame('До', viewedRun, step, 'before'),
+        runFrame(comparedRun ? 'Текущий результат' : 'После', viewedRun, step, 'after'));
+    const fields = [['Ожидалось',describeCaseState(expected)],['Наблюдалось',describeCaseState(step?.after)],
+        ['Статус проверки',verdicts[step?.verdict] || 'Требует проверки'], ['Причина остановки',step?.reason]];
+    byId('run-observations').replaceChildren(...fields.filter(([,value])=>value).flatMap(([label,value]) => {
+        const term = document.createElement('dt'), description = document.createElement('dd');
+        term.textContent = label; description.textContent = value;
+        if (label === 'Статус проверки') {
+            description.className = 'run-verdict';
+            description.dataset.state = step?.verdict || 'review';
+        }
+        return [term,description];
+    }));
+    for (const actor of ['agent','human']) {
+        const evaluation = viewedRun.assessments?.[actor];
+        byId(actor + '-assessment').textContent = evaluation ?
+            [verdicts[evaluation.verdict], 'Шаг ' + evaluation.step, evaluation.reason].join(' · ') : 'Оценка отсутствует.';
+    }
+    const files = byId('run-artifacts');
+    files.replaceChildren(...(viewedRun.artifacts || []).map(file => {
+        const row = document.createElement('li'), link = document.createElement('a');
+        link.href = runPath(viewedRun.id) + '/files/' + encodeURIComponent(file.id);
+        link.textContent = file.name + ' · шаг ' + file.step;
+        row.append(link);
+        return row;
+    }));
+    files.hidden = !files.children.length;
+    byId('assessment-form').querySelector('button').disabled = !step;
+}
+
+async function loadRun() {
+    const version = ++runViewVersion;
+    const issue = byId('run-dialog-error');
+    issue.hidden = true;
+    try {
+        const [current, previous] = await Promise.all([
+            request(runPath(runHistorySelect.value)),
+            compareRunSelect.value && compareRunSelect.value !== runHistorySelect.value ? request(runPath(compareRunSelect.value)) : null,
+        ]);
+        if (version !== runViewVersion) return;
+        viewedRun = current.data;
+        comparedRun = previous?.data || null;
+        const index = runStepSelect.value;
+        runStepSelect.replaceChildren(...viewedRun.steps.map(item => {
+            const option = document.createElement('option');
+            option.value = item.index;
+            option.textContent = 'Шаг ' + item.index + ' · ' + (verdicts[item.verdict] || 'Требует проверки');
+            return option;
+        }));
+        if ([...runStepSelect.options].some(option => option.value === index)) runStepSelect.value = index;
+        byId('run-meta').textContent = runMeta(viewedRun) + ' · ' + (verdicts[viewedRun.verdict] || 'Требует проверки') +
+            (viewedRun.duration_ms == null ? '' : ' · ' + (viewedRun.duration_ms / 1000).toLocaleString('ru') + ' с');
+        byId('report-preview').hidden = true;
+        showRunStep();
+    } catch (error) {
+        if (version !== runViewVersion) return;
+        issue.hidden = false;
+        issue.textContent = error.message;
+    }
+}
+
+byId('open-run-history').onclick = () => run(async () => {
+    runCaseId = selectedCase;
+    const {data} = await request('/api/cases/' + encodeURIComponent(runCaseId) + '/runs');
+    if (!data.runs.length) { showNotice('У этого кейса пока нет прогонов.'); return; }
+    byId('run-dialog-title').textContent = currentCase()?.name || 'Результаты прогона';
+    const options = data.runs.map(item => {
+        const option = document.createElement('option');
+        option.value = item.id; option.textContent = (verdicts[item.verdict] || 'Прогон') + ' · ' + runMeta(item); return option;
+    });
+    runHistorySelect.replaceChildren(...options);
+    compareRunSelect.replaceChildren(new Option('До и после одного прогона',''), ...options.map(option => option.cloneNode(true)));
+    byId('run-frames').replaceChildren();
+    byId('run-observations').replaceChildren();
+    byId('report-preview').hidden = true;
+    byId('assessment-reason').value = '';
+    runDialog.showModal();
+    await loadRun();
+});
+byId('close-run').onclick = () => runDialog.close();
+runHistorySelect.onchange = loadRun;
+compareRunSelect.onchange = loadRun;
+runStepSelect.onchange = showRunStep;
+byId('show-report').onclick = () => {
+    if (!viewedRun) return;
+    const path = runPath(viewedRun.id) + '/report?format=';
+    const panel = byId('report-preview');
+    panel.querySelector('iframe').src = path + 'html';
+    byId('report-pdf').href = path + 'pdf';
+    byId('report-json').href = path + 'json';
+    panel.hidden = false;
+};
+byId('assessment-form').onsubmit = event => {
+    event.preventDefault();
+    run(async () => {
+        const reason = byId('assessment-reason').value.trim();
+        if (!reason || !viewedRun) return;
+        const issue = byId('run-dialog-error');
+        issue.hidden = true;
+        try {
+            const body = {actor:'human',step:Number(runStepSelect.value),verdict:byId('assessment-verdict').value,reason};
+            const {data} = await request(runPath(viewedRun.id) + '/assessment', body, session, 'PATCH');
+            viewedRun = data;
+            showRunStep();
+            byId('assessment-reason').value = '';
+        } catch (error) {
+            issue.hidden = false; issue.textContent = error.message;
+        }
+    });
+};
+
+const draftDialog = byId('draft-dialog');
+let selectedDraft;
+
+function openDraft(id) {
+    run(async () => {
+        const {data} = await request('/api/drafts/' + encodeURIComponent(id));
+        selectedDraft = data;
+        byId('draft-title').textContent = data.name;
+        byId('draft-urls').textContent = 'Начало: ' + data.start_url +
+            (data.resume_url === data.start_url ? '' : ' · Продолжить с: ' + data.resume_url);
+        byId('draft-steps').replaceChildren(...data.steps.map(step => {
+            const row = document.createElement('li');
+            row.textContent = [operations[step.action], step.target?.name, step.file?.name].filter(Boolean).join(' · ');
+            return row;
+        }));
+        const holder = drafts.find(item => item.id === id)?.active_session;
+        const inAnotherSession = holder && holder !== session;
+        byId('resume-draft').disabled = !!inAnotherSession || holder === session;
+        byId('save-draft').disabled = !!inAnotherSession || !data.steps.length;
+        byId('delete-draft').disabled = !!inAnotherSession;
+        byId('draft-error').hidden = true;
+        draftDialog.showModal();
+    });
+}
+
+function modifyDraft(operation) {
+    run(async () => {
+        const path = '/api/drafts/' + encodeURIComponent(selectedDraft.id);
+        const errorField = byId('draft-error');
+        errorField.hidden = true;
+        try {
+            const {data} = operation === 'delete' ? await request(path, undefined, session, 'DELETE') :
+                await request(path + '/' + operation, {});
+            draftDialog.close();
+            if (operation === 'resume') byId('case-name').value = data.recording.name;
+            await refreshWorkspace();
+            if (operation === 'save') await selectCase(data.id);
+            if (operation === 'resume') poll();
+        } catch (error) {
+            if (!draftDialog.open) throw error;
+            errorField.hidden = false;
+            errorField.textContent = error.message;
+        }
+    });
+}
+
+byId('resume-draft').onclick = () => modifyDraft('resume');
+byId('save-draft').onclick = () => modifyDraft('save');
+byId('delete-draft').onclick = () => modifyDraft('delete');
+byId('close-draft').onclick = () => draftDialog.close();
+
+const exportDialog = byId('export-dialog');
+const importFile = byId('import-file');
+
+async function downloadCases(ids, setId) {
+    const query = new URLSearchParams();
+    if (setId) query.set('set_id',setId);
+    else ids.forEach(id => query.append('case_id',id));
+    const response = await apiFetch('/api/cases/export?' + query);
+    if (!response.ok) throw new Error((await response.json()).detail || 'Экспорт недоступен.');
+    const href = URL.createObjectURL(await response.blob());
+    const link = document.createElement('a');
+    link.href = href;
+    link.download = ids.length === 1 ? 'tabrin-case-' + ids[0] + '.json' : 'tabrin-cases.json';
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(href), 1000);
+}
+
+byId('export-case').onclick = () => run(() => downloadCases([selectedCase]));
+byId('export-cases').onclick = () => {
+    byId('export-options').replaceChildren(...cases.map(item => {
+        const label = document.createElement('label');
+        const checkbox = document.createElement('input');
+        checkbox.type = 'checkbox';
+        checkbox.value = item.id;
+        checkbox.checked = true;
+        label.append(checkbox,' ' + item.name);
+        return label;
+    }));
+    byId('export-error').hidden = true;
+    exportDialog.showModal();
+};
+byId('close-export').onclick = () => exportDialog.close();
+byId('export-form').onsubmit = event => {
+    event.preventDefault();
+    run(async () => {
+        const ids = [...byId('export-options').querySelectorAll('input:checked')].map(item => item.value);
+        const errorField = byId('export-error');
+        try {
+            if (!ids.length) throw new Error('Выберите хотя бы один кейс.');
+            await downloadCases(ids);
+            exportDialog.close();
+        } catch (error) {
+            errorField.hidden = false;
+            errorField.textContent = error.message;
+        }
+    });
+};
+byId('import-cases').onclick = () => importFile.click();
+importFile.onchange = () => {
+    const file = importFile.files[0];
+    importFile.value = '';
+    if (!file) return;
+    run(async () => {
+        const response = await apiFetch('/api/cases/import', {method:'POST',headers:{'Content-Type':'application/json'},body:file});
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.detail || 'Импорт недоступен.');
+        await refreshWorkspace();
+        if (data.added.length) await selectCase(data.added[0]);
+        showNotice('Добавлено: ' + data.added.length + ' · Уже в библиотеке: ' + data.existing +
+            (data.conflicts ? ' · Сохранено под новым ID: ' + data.conflicts : ''));
+    });
+};
+
+const setsDialog = byId('sets-dialog');
+const activeSetInput = byId('active-set');
+const setName = byId('set-name');
+const setCaseChoice = byId('set-case-choice');
+const setRunChoice = byId('set-run-choice');
+let setOrder = [];
+let setRuns = [];
+let setPending = false;
+
+const selectedSet = () => caseSets.find(item => item.id === activeSetInput.value);
+const setSaved = () => selectedSet()?.name === setName.value.trim() && JSON.stringify(selectedSet().case_ids) === JSON.stringify(setOrder);
+
+function renderSetOrder() {
+    byId('set-order').replaceChildren(...setOrder.map((id,index) => {
+        const row = document.createElement('li');
+        const name = cases.find(item => item.id === id)?.name || id;
+        row.textContent = name;
+        for (const [label, delta, text] of [['Выше',-1,'↑'],['Ниже',1,'↓'],['Убрать',0,'×']]) {
+            const button = document.createElement('button');
+            const neighbor = index + delta;
+            button.type = 'button'; button.textContent = text;
+            button.setAttribute('aria-label', label + ' · ' + name);
+            button.disabled = setPending || neighbor < 0 || neighbor >= setOrder.length;
+            button.onclick = () => {
+                if (delta) [setOrder[index],setOrder[neighbor]] = [setOrder[neighbor],setOrder[index]];
+                else setOrder.splice(index,1);
+                renderSetOrder();
+            };
+            row.append(button);
+        }
+        return row;
+    }));
+    const oldChoice = setCaseChoice.value;
+    setCaseChoice.replaceChildren(...cases.filter(item=>!setOrder.includes(item.id)).map(item=>new Option(item.name,item.id)));
+    if ([...setCaseChoice.options].some(option=>option.value===oldChoice)) setCaseChoice.value = oldChoice;
+    byId('save-set').disabled = setPending || !setName.value.trim() || !setOrder.length || setSaved();
+    byId('run-set').disabled = setPending || !setSaved() || !!recording || activeAgent()?.owner !== 'agent';
+    byId('export-set').disabled = setPending || !setSaved();
+    byId('add-set-case').disabled = setPending || !setCaseChoice.value;
+    activeSetInput.disabled = setPending;
+    setName.disabled = setPending;
+}
+
+function chooseSetRun() {
+    const run = setRuns.find(item=>item.id===setRunChoice.value);
+    byId('set-outcomes').hidden = !run;
+    byId('show-set-report').hidden = !run;
+    byId('set-report-preview').hidden = true;
+    byId('set-outcomes').replaceChildren(...(run?.cases || []).map(item => {
+        const row = document.createElement('li');
+        row.textContent = item.name + ' · ' + (verdicts[item.verdict] || 'Требует проверки') +
+            (item.previous_verdict && item.verdict !== item.previous_verdict ? ' · раньше: ' + verdicts[item.previous_verdict] : '') +
+            (item.reason ? ' · ' + item.reason : '');
+        return row;
+    }));
+}
+
+async function loadSetRuns() {
+    const id = selectedSet()?.id;
+    const {data} = id ? await request('/api/case-sets/' + encodeURIComponent(id) + '/runs') : {data:{runs:[]}};
+    setRuns = data.runs;
+    setRunChoice.replaceChildren(...setRuns.map(item => new Option(
+        (verdicts[item.verdict] || 'Прогон') + ' · ' + new Date(item.at * 1000).toLocaleString('ru'), item.id)));
+    byId('set-run-label').hidden = !setRuns.length;
+    chooseSetRun();
+}
+
+function setCommand(operation) {
+    if (setPending) return;
+    setPending = true;
+    renderSetOrder();
+    const notice = byId('set-notice');
+    notice.hidden = true;
+    Promise.resolve().then(operation).catch(error => {
+        notice.hidden = false;
+        notice.textContent = error.message;
+    }).finally(() => {
+        setPending = false;
+        renderSetOrder();
+    });
+}
+
+function setOptions(id) {
+    activeSetInput.replaceChildren(new Option('Новый набор',''), ...caseSets.map(item=>new Option(item.name,item.id)));
+    activeSetInput.value = id || '';
+}
+
+function pickSet() {
+    const item = selectedSet();
+    setOrder = item ? [...item.case_ids] : [];
+    setName.value = item?.name || '';
+    setCommand(loadSetRuns);
+}
+
+byId('open-sets').onclick = () => {
+    setOptions(caseSets[0]?.id);
+    setsDialog.showModal();
+    pickSet();
+};
+activeSetInput.onchange = pickSet;
+setName.oninput = renderSetOrder;
+setRunChoice.onchange = chooseSetRun;
+byId('close-sets').onclick = () => setsDialog.close();
+byId('add-set-case').onclick = () => {
+    if (setCaseChoice.value) setOrder.push(setCaseChoice.value);
+    renderSetOrder();
+};
+byId('save-set').onclick = () => setCommand(async () => {
+    const body = {name:setName.value.trim(),case_ids:setOrder};
+    const id = selectedSet()?.id;
+    const {data} = id ? await request('/api/case-sets/' + encodeURIComponent(id),body,session,'PATCH') :
+        await request('/api/case-sets',body);
+    await refreshWorkspace();
+    setOptions(data.id);
+    await loadSetRuns();
+});
+byId('run-set').onclick = () => setCommand(async () => {
+    const notice = byId('set-notice');
+    notice.textContent = 'Запускаю кейсы в указанном порядке…';
+    notice.hidden = false;
+    await request('/api/case-sets/' + encodeURIComponent(selectedSet().id) + '/run',{});
+    await refreshWorkspace();
+    await loadSetRuns();
+    notice.hidden = true;
+});
+byId('export-set').onclick = () => setCommand(() => downloadCases([],selectedSet().id));
+byId('show-set-report').onclick = () => {
+    const path = '/api/case-sets/' + encodeURIComponent(selectedSet().id) + '/runs/' + encodeURIComponent(setRunChoice.value) + '/report?format=';
+    const panel = byId('set-report-preview');
+    panel.querySelector('iframe').src = path + 'html';
+    byId('set-pdf').href = path + 'pdf';
+    byId('set-json').href = path + 'json';
+    panel.hidden = false;
+};
+
 const caseDialog = byId('case-dialog');
 const renameName = byId('rename-name');
 const batchTargets = byId('batch-targets');
@@ -1061,8 +1711,11 @@ byId('address-form').onsubmit = event => {
     if (!url) return;
     if (!/^https?:/i.test(url)) url = 'https://' + url;
     run(async () => {
-        const {data} = await request('/api/act', {action:'navigate',url});
-        showNotice(data.ok ? '' : data.error.message,!data.ok);
+        const {data} = owner === 'human' ? await request('/api/preview/navigate', {url}) :
+            await request('/api/act', {action:'navigate',url});
+        const denied = data.error?.http_status ? data.error : null;
+        if (data.ok || denied) renderSiteAccess(denied);
+        showNotice(data.ok || denied ? '' : data.error.message,!data.ok);
         poll();
     });
 };
@@ -1085,6 +1738,7 @@ function connectionText() {
         'GET ' + endpoint('/api/trace') + ' — журнал действий.',
         '',
         'Проверяй результат каждого действия. При неоднозначной или перекрытой цели обнови DOM, прежде чем выбирать снова.',
+        'При site_sign_in_required, site_access_denied или site_rate_limited остановись и сообщи пользователю причину. Он может взять управление в интерфейсе Tabrin.',
         'Документация API: ' + location.origin + '/docs'
     ].join('\n');
 }

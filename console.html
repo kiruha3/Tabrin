@@ -83,8 +83,12 @@ async function request(path, data) {
     const started = performance.now();
     const response = await apiFetch(path, data ? {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(data)} : {});
     const raw = await response.text();
-    if (!response.ok) throw new Error(`HTTP ${response.status}: ${raw.slice(0, 180)}`);
-    return {data:JSON.parse(raw), bytes:new TextEncoder().encode(raw).length, ms:Math.round(performance.now()-started)};
+    if (!response.ok && !response.headers.get('content-type')?.includes('application/json')) {
+        throw new Error(`HTTP ${response.status}: ${raw.slice(0, 180)}`);
+    }
+    const result = JSON.parse(raw);
+    if (!response.ok) throw new Error(result.error?.message || (typeof result.detail === 'string' ? result.detail : `HTTP ${response.status}: ${raw.slice(0, 180)}`));
+    return {data:result, bytes:new TextEncoder().encode(raw).length, ms:Math.round(performance.now()-started)};
 }
 
 function render(snapshot, stats) {

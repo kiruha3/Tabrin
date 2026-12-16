@@ -1,6 +1,7 @@
 import asyncio
 import json
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import httpx
 
@@ -17,6 +18,7 @@ class TestBrowser:
         self.headed = True
         self.focuses = 0
         self.page = SimpleNamespace(url='https://example.test/', is_closed=lambda: False)
+        self.sync_tabs = AsyncMock()
 
     async def set_control(self, owner):
         self.control_owner = owner
@@ -61,6 +63,7 @@ async def verify():
         unchanged = await client.get('/api/trace', params={'revision': data['revision']})
         assert unchanged.status_code == 204
         handoff = await client.post('/api/control', json={'owner': 'human'})
+        browser.sync_tabs.assert_awaited_once_with()
         assert handoff.json()['owner'] == 'human' and browser.focuses == 1
         held = await asyncio.wait_for(client.post('/api/act', json={'action': 'click', 'snapshot_id': 2, 'element': 'e1'}), 1)
         assert held.json()['error']['code'] == 'human_control' and browser.snapshot_id == 3

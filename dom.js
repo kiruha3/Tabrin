@@ -1,4 +1,6 @@
-({query, offset, limit, target}) => {
+({query, offset, limit, target, accessStatuses}) => {
+    const status = accessStatuses ? performance.getEntriesByType('navigation')[0]?.responseStatus : undefined;
+    if (accessStatuses?.includes(status)) return {snapshot:{http_status:status}};
     const normalize = value => String(value ?? '').replace(/\s+/g, ' ').trim();
     const short = (value, limit = 160) => normalize(value).slice(0, limit);
     const controlRoles = ['button', 'link', 'checkbox', 'radio', 'tab', 'menuitem', 'menuitemcheckbox',
@@ -114,6 +116,9 @@
     const snapshotUrl = location.href;
     const activeElement = document.activeElement;
     let focused = activeElement === document.body || !activeElement ? null : {};
+    const secretField = (el, name) => el.type === 'password' || (el.matches('input,textarea,[contenteditable=true]') &&
+        [el.autocomplete, el.id, el.getAttribute('name'), el.getAttribute('placeholder'), name].some(value =>
+            /password|passphrase|парол[ья]|одноразов|код подтверждения|\bone-time-code\b|\botp\b|api[ _-]?key|access[ _-]?token/i.test(value ?? '')));
     targets.isCurrent = () => document === targets.document && location.href === snapshotUrl &&
         innerWidth === viewport.width && innerHeight === viewport.height && devicePixelRatio === viewport.dpr;
     targets.focusIsCurrent = () => activeElement === document.activeElement;
@@ -138,7 +143,7 @@
         if (row) item.row = row;
         const testId = short(el.getAttribute('data-testid'));
         if (testId) item.test_id = testId;
-        if (el === activeElement && el.type !== 'password') {
+        if (el === activeElement && !secretField(el, name)) {
             focused = {...item};
             delete focused.expanded;
         }
@@ -153,7 +158,7 @@
         if (!item.actionable) item.state = status;
         if (el === document.activeElement) item.focused = true;
         if (el.readOnly || el.getAttribute('aria-readonly') === 'true') item.readonly = true;
-        if (el.type === 'password') item.masked = true;
+        if (secretField(el, name)) item.masked = true;
         if (el.type === 'file') item.file_input = true;
         if (el.matches('input[type=checkbox],input[type=radio]')) item.checked = el.checked;
         if (el.matches(gridCheckbox)) item.checked = !!el.querySelector('input[type=checkbox]')?.checked;
@@ -190,7 +195,7 @@
     }
     const snippets = (selectors, max) => Array.from(scope.querySelectorAll(selectors)).filter(visible)
         .slice(0, max).map(el => short(labelText(el), 240)).filter(Boolean);
-    return {snapshot:{url:snapshotUrl,viewport,title:short(document.title),dialog:dialog ? short(nameOf(dialog) || 'Диалог') : null,
+    return {snapshot:{url:snapshotUrl,viewport,http_status:status,title:short(document.title),dialog:dialog ? short(nameOf(dialog) || 'Диалог') : null,
         headings:snippets('h1,h2,h3,[role=heading]', 8), messages:snippets('[role=status],[role=alert],output', 6),
         focused, loading, elements, total, next_offset:offset + elements.length < total ? offset + elements.length : null}, targets};
 }
