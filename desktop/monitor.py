@@ -94,6 +94,13 @@ class Monitor(DesktopTarget):
             items.append(dict(win, active=win["hwnd"] == foreground()))
         return items
 
+    def visual_window(self):
+        guard()
+        self.lookup()
+        hwnd = foreground()
+        self.check_window(hwnd)
+        return Window(hwnd, self)
+
     def act(self, native, step):
         guard()
         self.lookup()

@@ -45,6 +45,7 @@ async def monitor(connection):
     if grant is connection:
         connection["stop"].set()
         grant = None
+    await worker(connection["vision"].close)
 
 
 async def worker(func, *args):
@@ -82,7 +83,7 @@ def record(scope, result):
             "scope": scope,
             "ok": result["ok"],
             "ms": result["elapsed_ms"],
-            "actions": [s["action"] for s in result["steps"]],
+            "actions": [s["action"] for s in result["steps"]] + ([result["failed_action"]] if result.get("failed_action") else []),
             "error": result.get("error"),
         }
     )
@@ -119,6 +120,8 @@ async def agent_view():
 @app.post("/api/desktop/feed")
 async def feed(request: Request, query: FeedQuery):
     protect(request)
+    if query.scope == "dexter":
+        return authorize(request)["vision"].preview.read(query.after)
     if query.scope == "desktop":
         return authorize(request)["reply"].read(query.after)
     browser, _ = tabrin.browser_scope(request)
@@ -169,6 +172,7 @@ async def connect(request: Request, choice: Choice | DisplayChoice):
         raise HTTPException(409, "Выбранное окно или монитор недоступны") from error
     if active() or "desktop" in locks:
         raise HTTPException(409, "Подключение уже занято")
+    from .vision import Vision
     from .win_ui import stopped
 
     stopped.clear()
@@ -178,6 +182,7 @@ async def connect(request: Request, choice: Choice | DisplayChoice):
         "stop": stopped,
         "token": secrets.token_urlsafe(32),
         "reply": LatestReply(),
+        "vision": Vision(),
     }
     grant["monitor"] = asyncio.create_task(monitor(grant))
     return {"token": grant["token"], "window": target.info}
@@ -245,7 +250,9 @@ async def quick(request: Request, plan: Plan):
     locks.add(key)
     try:
         if desktop:
-            result = await worker(current["target"].execute, plan.steps, lambda: active() is current)
+            result = await worker(
+                current["target"].execute, plan.steps, lambda: active() is current, current["vision"]
+            )
             if active() is not current:
                 raise HTTPException(403, "Доступ остановлен. Сверьте результат в окне")
         else:

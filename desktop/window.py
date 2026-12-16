@@ -5,11 +5,12 @@ from time import perf_counter, sleep
 
 from comtypes import COMError
 
-from .quick import elapsed, outcome
+from .quick import VISUAL, elapsed, outcome
 from .win_ui import (
     Control,
     NativeInput,
     Input,
+    InputSent,
     Mouse,
     absolute_axis,
     automation,
@@ -73,7 +74,7 @@ def pid(hwnd):
 
 
 class DesktopTarget:
-    def execute(self, steps, valid):
+    def execute(self, steps, valid, vision=None):
         start = perf_counter()
         rows = []
         try:
@@ -81,11 +82,18 @@ class DesktopTarget:
                 for step in steps:
                     require(valid(), "Доступ отозван")
                     tick = perf_counter()
-                    extra = self.act(native, step)
+                    if step.action in VISUAL:
+                        window = self.visual_window()
+                        extra = vision.run(window, native, step, valid)
+                    else:
+                        extra = self.act(native, step)
                     rows.append({"action": step.action, "ms": elapsed(tick), **extra})
         except (RuntimeError, COMError, OSError) as exc:
             reason = str(exc) if isinstance(exc, RuntimeError) else "Окно не ответило. Проверьте результат"
-            return outcome(rows, start, reason)
+            result = outcome(rows, start, reason, failed_action=steps[len(rows)].action if steps and len(rows) < len(steps) else None)
+            if getattr(exc, "input_sent", False):
+                result["input_sent"] = True
+            return result
         return outcome(rows, start)
 
 
@@ -256,7 +264,10 @@ class Window(DesktopTarget):
             native.fill_empty(control, step.value)
             pattern = control.element.GetCurrentPattern(uia.UIA_ValuePatternId)
             field = pattern.QueryInterface(uia.IUIAutomationValuePattern)
-            require(field.CurrentValue.rstrip("\r\n") == step.value.rstrip("\r\n"), "Текст не подтверждён")
+            current = field.CurrentValue.rstrip("\r\n")
+            if current != step.value.rstrip("\r\n"):
+                detail = "В тексте есть встроенный объект или эмодзи" if "\ufffc" in current else "Текст не совпал"
+                raise InputSent(f"{detail}. Проверьте поле перед продолжением. Повторный ввод отключён")
         elif step.action == "draw_path":
             require(control.role in ("group", "pane", "custom", "document"), "Укажите область рисования")
             points = [(left + dx, top + dy) for dx, dy in step.path]
@@ -265,25 +276,33 @@ class Window(DesktopTarget):
             require(step.action == "wait", "Недоступная команда")
         return {}
 
-    def screenshot(self):
-        import mss
-        from PIL import Image
-
+    def visual_window(self):
         self.verify()
-        fields = self.root.FindAll(4, automation.CreatePropertyCondition(30019, True))
-        require(not fields.Length, "В окне присутствует защищённое поле")
+        return self
+
+    def client_box(self):
         rect = w.RECT()
         origin = w.POINT()
         require(
             user.GetClientRect(self.hwnd, c.byref(rect)) and user.ClientToScreen(self.hwnd, c.byref(origin)),
             "Недоступны границы окна",
         )
-        left, top = origin.x, origin.y
-        box = (left, top, left + rect.right, top + rect.bottom)
         require(0 < rect.right * rect.bottom <= 16000000, "Недопустимый размер окна")
+        return origin.x, origin.y, origin.x + rect.right, origin.y + rect.bottom
+
+    def capture(self):
+        import mss
+        from PIL import Image
+
+        self.verify()
+        fields = self.root.FindAll(4, automation.CreatePropertyCondition(30019, True))
+        require(not fields.Length, "В окне присутствует защищённое поле")
+        box = self.client_box()
+        left, top = box[:2]
 
         def check():
             self.verify()
+            require(self.client_box() == box, "Изменились границы окна")
             for x in range(left + 2, box[2], 48):
                 for y in range(top + 2, box[3], 48):
                     require(
@@ -295,6 +314,10 @@ class Window(DesktopTarget):
         with mss.MSS() as s:
             raw = s.grab(box)
         check()
+        return box, Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
+
+    def screenshot(self):
+        _, image = self.capture()
         output = BytesIO()
-        Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX").save(output, "PNG")
+        image.save(output, "PNG")
         return output.getvalue()

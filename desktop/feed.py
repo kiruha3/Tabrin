@@ -15,7 +15,7 @@ browser_replies = WeakKeyDictionary()
 
 
 class FeedQuery(BaseModel):
-    scope: Literal["browser", "desktop"]
+    scope: Literal["browser", "desktop", "dexter"]
     after: str = Field(default="", max_length=32)
 
 

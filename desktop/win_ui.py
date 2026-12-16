@@ -27,6 +27,10 @@ automation = CreateObject(uia.CUIAutomation, interface=uia.IUIAutomation)
 stopped = Event()
 
 
+class InputSent(RuntimeError):
+    input_sent = True
+
+
 def require(condition, reason):
     if not condition:
         raise RuntimeError(reason)

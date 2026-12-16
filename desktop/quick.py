@@ -7,6 +7,16 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 import app as tabrin
 
 
+class ExpectedElement(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: str = Field(min_length=1, max_length=256)
+    role: str | None = Field(default=None, min_length=1, max_length=40)
+    test_id: str | None = Field(default=None, min_length=1, max_length=256)
+
+
+VISUAL = {"locate", "visual_click", "remember"}
+
+
 class Step(BaseModel):
     model_config = ConfigDict(extra="forbid")
     action: Literal[
@@ -24,6 +34,9 @@ class Step(BaseModel):
         "focus",
         "windows",
         "read",
+        "locate",
+        "visual_click",
+        "remember",
     ]
     name: str | None = Field(default=None, min_length=1, max_length=256)
     role: str | None = Field(default=None, min_length=1, max_length=40)
@@ -40,6 +53,11 @@ class Step(BaseModel):
     point: tuple[int, int] | None = None
     hwnd: int | None = Field(default=None, gt=0, le=0xFFFFFFFF)
 
+    target: str | None = Field(default=None, min_length=1, max_length=200)
+    sample: str | None = Field(default=None, min_length=1, max_length=60)
+    area: tuple[int, int, int, int] | None = None
+    expect: ExpectedElement | None = None
+
     def selector(self):
         return {k: getattr(self, k) for k in ("name", "role", "test_id", "region") if getattr(self, k)}
 
@@ -53,6 +71,26 @@ class Plan(BaseModel):
     def validate_steps(self):
         for s in self.steps:
             a = s.action
+            if a in VISUAL:
+                allowed = {"action", "name", "role", "test_id", "area", "target", "sample", "timeout_ms", "expect"}
+                if self.scope != "desktop" or s.model_fields_set - allowed:
+                    raise ValueError("Визуальная команда требует окно Windows")
+                if s.area and (min(s.area[:2]) < 0 or min(s.area[2:]) < 8):
+                    raise ValueError("Укажите область [x, y, ширина, высота] внутри окна")
+                if (a == "visual_click") != bool(s.expect):
+                    raise ValueError("Для visual_click укажите новый элемент expect")
+                if a == "remember":
+                    if not s.sample or not s.area or s.target or s.selector():
+                        raise ValueError("Для remember укажите sample и area")
+                elif not (s.target or s.sample or s.selector()):
+                    raise ValueError("Задайте селектор, образец или описание цели")
+                if s.target and not s.target.strip():
+                    raise ValueError("Пустое описание цели")
+                if s.selector() and not (s.name or s.test_id):
+                    raise ValueError("Одной роли недостаточно для выбора цели")
+                continue
+            if any(field is not None for field in (s.target, s.sample, s.area, s.expect)):
+                raise ValueError("Параметры визуального поиска неприменимы к этому действию")
             if self.scope == "browser" and (
                 a in {"draw_path", "focus", "read", "windows"} or s.point is not None or s.hwnd
             ):

@@ -4,6 +4,7 @@ param(
     [switch]$Pair,
     [switch]$Fast,
     [switch]$Server,
+    [switch]$Dexter,
     [ValidateRange(1,65535)][int]$Port=8091,
     [int]$Friend,
     [string]$Python = ''
@@ -11,7 +12,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 Push-Location -LiteralPath (Split-Path -Parent $PSScriptRoot)
-$names = 'AGENT_BROWSER_PORT','AGENT_BROWSER_KEEP_COOKIES','TEMP','TMP','TMPDIR','PYTHONPATH','PYTHONUTF8','PYTHONDONTWRITEBYTECODE','PIP_CACHE_DIR','PLAYWRIGHT_BROWSERS_PATH','NODE_COMPILE_CACHE'
+$names = 'AGENT_BROWSER_PORT','AGENT_BROWSER_KEEP_COOKIES','TEMP','TMP','TMPDIR','PYTHONPATH','PYTHONUTF8','PYTHONDONTWRITEBYTECODE','PIP_CACHE_DIR','PLAYWRIGHT_BROWSERS_PATH','NODE_COMPILE_CACHE','TABRIN_DEXTER','NO_PROXY'
 $prior = @{}
 foreach ($name in $names) { $prior[$name] = [Environment]::GetEnvironmentVariable($name, 'Process') }
 try {
@@ -37,6 +38,14 @@ try {
         $env:PLAYWRIGHT_BROWSERS_PATH = Join-Path $env:LOCALAPPDATA 'ms-playwright'
     }
     if ($Server) {
+        $env:TABRIN_DEXTER = '0'
+        if ($Dexter) {
+            $client = Join-Path $PWD '.tmp\dexter\client'
+            if (-not (Test-Path -LiteralPath "$client\vla_client")) { throw 'Run desktop\dexter.ps1 -Install first.' }
+            $env:PYTHONPATH = "$client;$env:PYTHONPATH"
+            $env:NO_PROXY = "127.0.0.1,localhost,$env:NO_PROXY"
+            $env:TABRIN_DEXTER = '1'
+        }
         $env:AGENT_BROWSER_PORT=[string]$Port
         $env:AGENT_BROWSER_KEEP_COOKIES='1'
         & $Python -B -m desktop.server --port $Port

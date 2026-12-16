@@ -52,6 +52,12 @@ function summary(data) {
         const line = node('div', null, 'step');
         line.append(node('span', index + 1 + '. ' + step.action), node('small', step.ms + ' мс'));
         view.append(line);
+        if (step.source && step.client_point) {
+            const source = {dexter:'Dexter', sample:'Образец', uia:'Windows UI Automation'}[step.source];
+            const action = step.verified ? 'Клик подтверждён' : 'Без нажатия';
+            view.append(node('p', [source, action, step.client_point.join(', ') + ' px'].join(' · '), 'notice'));
+            view.append(node('small', 'Захват ' + step.capture_ms + ' мс · Поиск ' + step.locate_ms + ' мс · Проверка ' + step.check_ms + ' мс'));
+        }
         for (const win of step.windows || []) {
             view.append(node('p', [win.hwnd, win.app, win.title, win.active ? 'В фокусе' : ''].filter(Boolean).join(' · ')));
         }
@@ -99,6 +105,7 @@ footer{padding-top:8px}
 .labels .blocked{background:#fff3dc;color:#815119}
 .step{justify-content:space-between;margin-top:8px;padding:8px 0}
 .step+.elements{margin-top:4px}
+#dexter{margin-bottom:10px}
 .error,.notice{padding:10px;border-radius:6px;margin:6px 0}
 .error{background:#fff2ef;color:#902f22}
 img{display:block;width:auto;max-width:100%;max-height:calc(62vh - 34px);margin:auto}
@@ -109,6 +116,7 @@ img.full-size{max-width:none;max-height:none}
     .element code:not(.id),.labels{grid-column:2;justify-content:start}
 }
 </style>
+<button id="dexter" type="button" aria-pressed="false" hidden>Показать кадр Dexter</button>
 <div id="empty" role="status"></div>
 <article hidden>
     <header>
@@ -128,7 +136,12 @@ class AgentView extends HTMLElement {
         this.article = this.shadowRoot.querySelector('article');
         this.content = this.shadowRoot.querySelector('section');
         this.json = this.shadowRoot.querySelector('article > pre');
-        this.toggle = this.shadowRoot.querySelector('button');
+        this.toggle = this.shadowRoot.querySelector('article button');
+        this.dexter = this.shadowRoot.querySelector('#dexter');
+        this.dexter.onclick = () => {
+            this.showDexter = !this.showDexter;
+            this.restart();
+        };
         this.toggle.onclick = () => {
             const image = this.content.querySelector('img');
             if (!image) return this.setRaw(this.json.hidden);
@@ -151,6 +164,7 @@ class AgentView extends HTMLElement {
 
     setSource(scope, suffix = '', token = '') {
         if (scope === this.scope && suffix === this.suffix && token === this.token) return;
+        this.showDexter = false;
         this.scope = scope;
         this.suffix = suffix;
         this.token = token;
@@ -160,7 +174,13 @@ class AgentView extends HTMLElement {
     restart() {
         clearTimeout(this.timer);
         this.controller?.abort();
-        this.clear('Пока нет ответов. Здесь появятся данные после первого запроса агента.');
+        this.dexter.hidden = this.scope !== 'desktop' || !this.token;
+        this.dexter.textContent = this.showDexter ? 'Вернуться к ответу агента' : 'Показать кадр Dexter';
+        this.dexter.setAttribute('aria-pressed', String(!!this.showDexter));
+        this.shadowRoot.querySelector('footer').textContent = this.showDexter
+            ? 'Последний JPEG для локальной модели. Этот кадр не включается в ответ агенту.'
+            : 'Обновляется после запросов к Tabrin. Скриншот появится, только если его запросили.';
+        this.clear(this.showDexter ? 'Dexter ещё не получал кадр.' : 'Пока нет ответов. Здесь появятся данные после первого запроса агента.');
         if (!this.scope || document.hidden) return;
         if (this.scope === 'desktop' && !this.token) {
             this.clear('Для просмотра подключите окно Windows в этой вкладке.');
@@ -194,7 +214,7 @@ class AgentView extends HTMLElement {
         this.clear('');
         const value = name => headers.get('X-Reply-' + name);
         const stamp = new Date(Number(value('Time')));
-        this.article.querySelector('strong').textContent = local ? 'Локальный снимок' : 'Последний ответ';
+        this.article.querySelector('strong').textContent = local ? 'Локальный снимок' : this.showDexter ? 'Вход модели' : 'Последний ответ';
         this.article.querySelector('code').textContent = local || value('Path');
         this.article.querySelector('time').textContent = stamp.toLocaleTimeString('ru');
         const kind = image ? result.type.split('/')[1].toUpperCase() : 'JSON';
@@ -203,7 +223,7 @@ class AgentView extends HTMLElement {
         if (image) {
             this.toggle.textContent = 'Размер 1:1';
             const img = node('img');
-            img.alt = local ? 'Разовый снимок всего монитора' : 'Снимок, отправленный агенту';
+            img.alt = local ? 'Разовый снимок всего монитора' : this.showDexter ? 'Входной кадр Dexter' : 'Снимок, отправленный агенту';
             this.imageURL = URL.createObjectURL(result);
             img.src = this.imageURL;
             this.content.append(img);
@@ -222,12 +242,12 @@ class AgentView extends HTMLElement {
             if (this.token) headers.Authorization = 'Bearer ' + this.token;
             const response = await fetch('/api/desktop/feed' + this.suffix, {
                 method:'POST', headers, cache:'no-store',
-                body:JSON.stringify({scope:this.scope, after:this.after}),
+                body:JSON.stringify({scope:this.showDexter ? 'dexter' : this.scope, after:this.after}),
                 signal:AbortSignal.any([signal, AbortSignal.timeout(5000)])
             });
             if (signal.aborted) return;
             if (response.status === 204) {
-                if (!response.headers.has('X-Reply-Id')) this.clear('Пока нет ответов. Здесь появятся данные после первого запроса агента.');
+                if (!response.headers.has('X-Reply-Id')) this.clear(this.showDexter ? 'Dexter ещё не получал кадр.' : 'Пока нет ответов. Здесь появятся данные после первого запроса агента.');
                 return;
             }
             if (!response.ok) {
@@ -363,6 +383,7 @@ class MonitorView extends HTMLElement {
     async capture() {
         if (this.token) {
             const token = this.token;
+            if (this.viewer.showDexter) this.viewer.dexter.click();
             const response = await fetch('/api/desktop/screenshot', {
                 headers:{Authorization:'Bearer ' + token},cache:'no-store',signal:AbortSignal.timeout(8000)
             });
