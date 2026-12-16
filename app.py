@@ -927,6 +927,8 @@ async def local_client(request: Request, call_next):
     ):
         return JSONResponse({'detail': 'API доступен из локальной консоли или CLI.'}, status_code=403)
     response = await call_next(request)
+    if request.url.path in {'/', '/trace'} and getattr(app.state, 'desktop_enabled', False):
+        response.headers['X-Frame-Options'] = 'DENY'
     response.headers['Cache-Control'] = 'no-store'
     return response
 
@@ -1658,6 +1660,7 @@ async def trace(request: Request, revision: int | None = Query(None, ge=0)):
             'control': {'owner': browser.control_owner, 'headed': browser.headed},
             'tabs': browser.tab_list() if isinstance(browser, AgentBrowser) else [],
             'site_settings_available': isinstance(browser, AgentBrowser),
+            'desktop_enabled': getattr(app.state, 'desktop_enabled', False),
             'access_error': denied.result()['error'] if denied else None,
             'file_picker': isinstance(browser, AgentBrowser) and browser.control_owner == 'human' and browser.chooser is not None,
             'page_url': browser.page.url if browser.page.url != 'about:blank' else ''}

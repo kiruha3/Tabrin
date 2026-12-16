@@ -70,6 +70,11 @@ overflow-wrap:anywhere;line-height:1.35}
 border:1px solid var(--line);border-radius:6px 0 0 0;background:#fff;color:var(--green);cursor:nwse-resize}
 .preview-toolbar button{font:inherit;color:var(--green);background:white;border:1px solid var(--line);border-radius:8px;padding:5px 9px;cursor:pointer}
 .preview-toolbar button:disabled{opacity:.5;cursor:default}
+.preview-mode{display:flex;flex-wrap:wrap;gap:3px;background:#edf3ef;padding:3px;border-radius:9px}
+.preview-mode button{border:0;background:transparent;color:var(--muted);font-size:14px}
+.preview-mode button[aria-pressed=true]{background:white;box-shadow:0 1px 4px #163a2720;color:var(--green);font-weight:620}
+.agent-mode :is(#preview-toggle,#viewport,.viewport-actions,#screen,#preview-note){display:none}
+#agent-source{margin-left:auto}
 .screen{position:relative;width:100%;margin:0;background:#edf3ee;overflow:hidden;border:1px solid var(--line);border-radius:8px;line-height:0;outline-offset:3px}
 .screen.portrait-frame{margin-inline:auto}
 .screen img{display:block;width:100%;height:auto;user-select:none;-webkit-user-drag:none}
@@ -135,6 +140,7 @@ border-radius:8px;padding:8px;font:12px/1.5 ui-monospace,monospace;color:var(--t
 <main>
     <header><h1>Tabrin</h1><div class="header-actions">
     <a id="console-link" href="/console">DOM и команды</a>
+    <a id="desktop-link" href="/desktop" hidden>Быстрые команды</a>
     <button id="copy-connection" type="button" disabled>Скопировать подключение</button>
     <span id="connection-status" class="copy-status" role="status" hidden></span>
     <button id="toggle-sidebar" type="button" aria-controls="sidebar" aria-expanded="true">Свернуть панель</button>
@@ -166,6 +172,14 @@ border-radius:8px;padding:8px;font:12px/1.5 ui-monospace,monospace;color:var(--t
     <div id="layout" class="layout">
     <section class="panel" aria-label="Превью страницы">
         <div class="preview-toolbar">
+            <div class="preview-mode" id="preview-mode" role="group" aria-label="Режим превью" hidden>
+                <button id="page-mode" type="button" aria-pressed="true" aria-controls="screen">Страница</button>
+                <button id="agent-mode" type="button" aria-pressed="false" aria-controls="agent-view">Что видит агент</button>
+            </div>
+            <div class="preview-mode" id="agent-source" role="group" aria-label="Источник данных" hidden>
+                <button id="browser-mode" type="button" aria-pressed="true">Браузер</button>
+                <button id="monitor-mode" type="button" aria-pressed="false">Весь монитор</button>
+            </div>
             <button id="preview-toggle" type="button">Включить превью</button>
             <span id="viewport" class="mono"></span>
             <div class="viewport-actions" aria-label="Размер области просмотра">
@@ -178,6 +192,10 @@ border-radius:8px;padding:8px;font:12px/1.5 ui-monospace,monospace;color:var(--t
                 <button id="apply-size" type="button" disabled>Применить размер</button>
                 </div></details>
             </div>
+        </div>
+        <div id="agent-preview" hidden>
+            <agent-view id="agent-view"></agent-view>
+            <monitor-view id="monitor-view" hidden></monitor-view>
         </div>
         <div id="screen" class="screen" tabindex="0" aria-label="Управляемая страница" hidden>
             <img id="frame" alt="Живое превью страницы" draggable="false"><span id="pointer" class="pointer" aria-hidden="true" hidden>➤</span><button class="grip" id="grip" type="button" aria-label="Потяните за угол, чтобы изменить размер" hidden>↘</button>
@@ -444,6 +462,52 @@ const heightInput = byId('custom-height');
 const screen = byId('screen');
 const frameImage = byId('frame');
 const previewNote = byId('preview-note');
+const agentView = byId('agent-view');
+const agentPreview = byId('agent-preview');
+const monitorView = byId('monitor-view');
+let monitorMode = location.hash === '#monitor';
+let loadingView = false;
+function configureView(available) {
+    if (!available && !agentPreview.hidden) setAgentMode(false);
+    if (available && !agentView.setSource && !loadingView) {
+        loadingView = true;
+        import('/desktop/agent-view.js').then(() => {
+            byId('preview-mode').hidden = byId('desktop-link').hidden;
+            if (monitorMode && owner === 'agent' && !byId('preview-mode').hidden) setAgentMode(true);
+        }).catch(() => { loadingView = false; });
+    }
+    byId('preview-mode').hidden = !available || !agentView.setSource;
+}
+
+function setAgentSource(monitor) {
+    monitorMode = monitor;
+    byId('browser-mode').setAttribute('aria-pressed', !monitor);
+    byId('monitor-mode').setAttribute('aria-pressed', monitor);
+    agentView.hidden = monitor;
+    monitorView.hidden = !monitor;
+    agentView.setSource(!agentPreview.hidden && !monitor ? 'browser' : null, sessionQuery(session));
+    monitorView.setActive(!agentPreview.hidden && monitor);
+}
+byId('browser-mode').onclick = () => setAgentSource(false);
+byId('monitor-mode').onclick = () => setAgentSource(true);
+
+function setAgentMode(show) {
+    if (show === !agentPreview.hidden) return;
+    agentPreview.hidden = !show;
+    byId('agent-source').hidden = !show;
+    screen.parentElement.classList.toggle('agent-mode', show);
+    byId('agent-mode').setAttribute('aria-pressed', show);
+    byId('page-mode').setAttribute('aria-pressed', !show);
+    setAgentSource(monitorMode);
+    screen.hidden = true;
+    frame = null;
+    latestId = 0;
+    byId('pointer').hidden = true;
+    updateResizeControls();
+    pollPreview();
+}
+byId('agent-mode').onclick = () => setAgentMode(true);
+byId('page-mode').onclick = () => setAgentMode(false);
 const filePanel = byId('file-panel'), localFile = byId('local-file');
 let filePicker = false;
 let downloadKey;
@@ -550,6 +614,8 @@ function renderControl(control) {
     byId('go').disabled = human && !siteSettingsAvailable;
     byId('handoff').textContent = human ? 'Вернуть агенту' : 'Взять управление';
     screen.classList.toggle('manual', human);
+    byId('agent-mode').disabled = human;
+    if (human) setAgentMode(false);
     updateResizeControls();
 }
 
@@ -586,20 +652,20 @@ function showPointer(pointer) {
 
 async function pollPreview() {
     clearTimeout(previewTimer);
-    if (!enabled || document.hidden || drawing) return;
+    if (!enabled || !agentPreview.hidden || document.hidden || drawing) return;
     drawing = true;
     try {
         const response = await apiFetch(`/api/preview?after=${latestId}`, {cache:'no-store',signal:AbortSignal.timeout(3000)});
         if (!response.ok) throw new Error('Превью недоступно.');
         const data = await response.json();
-        if (!enabled) return;
+        if (!enabled || !agentPreview.hidden) return;
         if (!drag) renderViewport(data.viewport);
         if (data.frame && !sending) {
             const source = `data:image/jpeg;base64,${data.frame.image}`;
             const loaded = new Image();
             loaded.src = source;
             await loaded.decode();
-            if (!enabled || sending) return;
+            if (!enabled || !agentPreview.hidden || sending) return;
             frame = {...data.frame, tab_id:data.tab_id};
             if (document.activeElement !== address && frame.url) address.value = frame.url;
             latestId = frame.id;
@@ -615,7 +681,7 @@ async function pollPreview() {
         previewNote.textContent = error.message;
     } finally {
         drawing = false;
-        if (enabled && !document.hidden) previewTimer = setTimeout(pollPreview, 180);
+        if (enabled && agentPreview.hidden && !document.hidden) previewTimer = setTimeout(pollPreview, 180);
     }
 }
 
@@ -804,6 +870,9 @@ async function poll() {
             render(data.events);
             siteSettingsAvailable = data.site_settings_available === true;
             byId('open-sites').hidden = !siteSettingsAvailable;
+            byId('desktop-link').hidden = !data.desktop_enabled;
+            byId('desktop-link').href = '/desktop' + sessionQuery(session);
+            configureView(data.desktop_enabled);
             renderControl(data.control);
             renderSiteAccess(data.access_error);
             renderPageTabs(data.tabs || []);

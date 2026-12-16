@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>Tabrin · Рабочий стол</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;overflow:hidden;background:#101719}
+img,main{position:absolute;inset:0;width:100%;height:100%}
+main>*{position:absolute;resize:none;padding:0;border:0;background:#00cf8b12;color:transparent;box-shadow:inset 0 0 0 2px #1ce1a1;outline:none;border-radius:4px;caret-color:transparent}
+main>*:focus{box-shadow:inset 0 0 0 2px #f7bd4c}
+</style>
+<img alt="Снимок монитора" id="frame">
+<main aria-label="Windows"></main>
+<script>
+const layer=document.querySelector('main');
+const frame=document.getElementById('frame');
+let active=null, hit=null, stroke=null;
+function locationOnFrame(event){
+    const rect=frame.getBoundingClientRect();
+    return {x:(event.clientX-rect.x+.5)/rect.width,y:(event.clientY-rect.y+.5)/rect.height};
+}
+layer.addEventListener('pointerdown',event=>{
+    if(event.isTrusted && active && event.target.dataset.testid){
+        stroke={key:event.target.dataset.testid,id:active,points:[locationOnFrame(event)]};
+    }
+});
+layer.addEventListener('pointermove',event=>{
+    if(event.isTrusted && event.buttons===1 && stroke && stroke.key===event.target.dataset.testid){
+        stroke.points.push(locationOnFrame(event));
+    }
+});
+window.takeStroke=()=>{
+    const result=stroke;
+    stroke=null;
+    return result;
+};
+window.display=async ({image,id,controls})=>{
+    hit=null;
+    stroke=null;
+    active=null;
+    layer.inert=true;
+    frame.src=image;
+    await frame.decode();
+    const previous=new Map([...layer.children].map(node=>[node.dataset.testid,node]));
+    for(const control of controls){
+        const {key,role,name,box}=control;
+        const node=previous.get(key) || document.createElement(role==='textbox'?'textarea':'button');
+        previous.delete(key);
+        node.dataset.testid=key;
+        node.setAttribute('aria-label',name);
+        const [left,top,right,bottom]=box;
+        Object.assign(node.style,{left:left+'%',top:top+'%',width:(right-left)+'%',height:(bottom-top)+'%'});
+        if(!node.isConnected) layer.append(node);
+    }
+    for(const node of previous.values()) node.remove();
+    active=id;
+    layer.inert=false;
+};
+layer.addEventListener('click',event=>{
+    if(!event.isTrusted || !active || !event.target.dataset.testid) return;
+    hit={id:active,key:event.target.dataset.testid,...locationOnFrame(event)};
+    active=null;
+});
+window.takeClick=()=>{
+    const result=hit;
+    hit=null;
+    return result;
+};
+</script>
+</html>

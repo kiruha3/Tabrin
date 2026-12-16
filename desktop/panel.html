@@ -1,0 +1,182 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Быстрые команды · Tabrin</title>
+<style>
+*{box-sizing:border-box} [hidden]{display:none!important}
+body{margin:0;color:#172e2b;background:#f4f7f4;font:15px/1.5 system-ui,sans-serif}
+main{width:min(1070px,94%);margin:24px auto}a{color:#14614f}
+header,.row,nav{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+header{justify-content:space-between;margin-bottom:22px}
+header a{font-weight:650;text-decoration:none}
+h1,h2,p{margin:0}h1{font-size:clamp(23px,3vw,30px);letter-spacing:-.04em}h2{font-size:18px}
+p,small{color:#526963}p{margin:8px 0 16px}
+.grid{display:grid;grid-template-columns:1.12fr 1fr;align-items:start;gap:18px}
+section{min-width:0;background:#fff;border:1px solid #dce7e1;border-radius:14px;padding:20px}
+button,select{cursor:pointer;font:inherit;border:1px solid #c5d5cd;border-radius:8px;background:#fff;color:inherit;padding:9px 13px}
+button{font-weight:580}button:hover{background:#eef6f1}button:disabled{opacity:.5;cursor:default}
+.primary{border-color:#14614f;background:#14614f;color:white}.primary:hover{background:#0d4c3f}
+nav{margin-bottom:20px;padding:4px;background:#edf3ef;border-radius:10px;gap:0}
+nav button{flex:1;background:none;border:0;padding:8px 4px;color:#526963}
+nav button[aria-pressed=true]{background:white;box-shadow:0 1px 5px #163a2720;color:#14614f}
+select{max-width:100%;width:100%;text-overflow:ellipsis;margin-bottom:12px}
+#window{margin-top:12px;overflow-wrap:anywhere}
+#stop{color:#922f29;border-color:#e9bebd}#stop:hover{background:#fff4f4}
+#feedback{margin:12px 0 0;overflow-wrap:anywhere}
+#journal{padding:0;list-style:none;margin:12px 0 0;max-height:210px;overflow:auto}
+li{border-top:1px solid #e1ebe5;padding:12px 0}li span{margin-left:auto;font-variant-numeric:tabular-nums}
+li strong{font-size:14px;color:#11624e}li small{display:block;overflow-wrap:anywhere}
+.bad{color:#a63b31}code,textarea{font:13px/1.5 ui-monospace,Consolas,monospace}
+#text{width:100%;min-height:110px;margin-top:12px}
+#badge{font-size:13px;background:#edf3ef;color:#496059;border-radius:50px;padding:6px 12px}
+#badge.active{background:#dcf6e8;color:#14614f}
+aside{margin-top:18px;font-size:13px;color:#526963}
+#agent-panel{margin-top:18px}#agent-panel h2{margin-bottom:12px}
+@media(max-width:760px){.grid{grid-template-columns:1fr}section{padding:14px}main{margin:14px auto}}
+</style>
+<main>
+<header><a id="back" href="/">← Tabrin</a><h1>Быстрые команды</h1><span id="badge">Windows отключена</span></header>
+<div class="grid">
+<section>
+<nav><button id="web" aria-pressed="true">Браузер</button><button id="monitor">Весь монитор ↗</button><button id="pc" aria-pressed="false">Окно Windows</button></nav>
+<div id="browser">
+<h2 id="sessionName">Браузерная сессия</h2>
+<p>Агент может выполнить несколько шагов одним запросом. При ошибке последовательность остановится на первом неподтверждённом шаге.</p>
+<div class="row"><button id="webCopy" class="primary">Скопировать подключение</button><button id="check">Прочитать страницу</button></div>
+</div>
+<div id="desktop" hidden>
+<h2>Доступ к одному окну</h2>
+<p>Агент сможет читать элементы, запрашивать снимок окна, нажимать кнопки и вводить текст. Агент сможет вывести выбранное окно на передний план.</p>
+<div id="grant">
+<select id="windows" aria-label="Окно Windows"></select>
+<div class="row"><button id="connect" class="primary" disabled>Разрешить на 10 минут</button><button id="refresh">Обновить</button></div>
+</div>
+<div id="connected" hidden>
+<strong id="window"></strong>
+<p>Передайте подключение выбранному агенту. Ключ действует до отключения или истечения срока.</p>
+<div class="row"><button id="copy" class="primary">Скопировать подключение</button><button id="stop">Остановить</button></div>
+</div>
+</div>
+<p role="status" id="feedback"></p>
+<textarea id="text" aria-label="Текст подключения" readonly hidden></textarea>
+</section>
+<section>
+<h2>Журнал команд</h2>
+<p>Действия и время выполнения без введённого текста и снимков.</p>
+<small id="empty">Команд пока нет</small>
+<ol id="journal"></ol>
+</section>
+</div>
+<section id="agent-panel">
+<h2>Что видит агент</h2>
+<agent-view id="agent-view"></agent-view>
+</section>
+<aside>Во время работы с Windows нажмите Esc для остановки. Закрытие этой вкладки не отзывает доступ. <a href="/docs" target="_blank" rel="noopener">Документация API</a></aside>
+</main>
+<script src="/desktop/agent-view.js" type="module"></script>
+<script>
+const $=id=>document.getElementById(id);
+const session=new URLSearchParams(location.search).get('session')||'main';
+const suffix=session==='main'?'':'?session='+encodeURIComponent(session);
+$('back').href='/'+suffix;
+$('sessionName').textContent='Браузерная сессия · '+(session==='main'?'Основная':session);
+let token='',last='',pending=false;
+function feedback(text='',bad=false){
+    $('feedback').textContent=text;
+    $('feedback').className=bad?'bad':'';
+}
+function resetCopy(){
+    $('text').hidden=true;
+    $('text').value='';
+}
+async function post(path,data={}){
+    const res=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json','X-Tabrin-Panel':'desktop'},body:JSON.stringify(data)});
+    const result=await res.json();
+    if(!res.ok)throw Error(typeof result.detail==='string'?result.detail:'Запрос отклонён');
+    return result;
+}
+const command=(name,data)=>post('/api/desktop/'+name,data);
+async function windows(){
+    const items=await command('windows');
+    $('windows').replaceChildren(new Option('Выберите открытое окно',''),...items.map(w=>new Option(w.app+' · '+w.title,w.hwnd)));
+    $('connect').disabled=true;
+}
+function showReply(){
+    const pc=!$('desktop').hidden;
+    $('agent-view').setSource?.(pc?'desktop':'browser',pc?'':suffix,pc?token:'');
+}
+customElements.whenDefined('agent-view').then(showReply);
+function render(data){
+    const win=data.window;
+    if(!win&&token){token='';resetCopy();feedback('Доступ остановлен')}
+    showReply();
+    $('grant').hidden=!!win;
+    $('connected').hidden=!win;
+    $('copy').disabled=!token;
+    $('window').textContent=win?win.app+' · '+win.title:'';
+    $('badge').textContent=win?'Windows · '+Math.floor(data.seconds/60)+':'+String(data.seconds%60).padStart(2,'0'):'Windows отключена';
+    $('badge').classList.toggle('active',!!win);
+    const key=JSON.stringify(data.history);
+    if(key===last)return;
+    last=key;
+    $('empty').hidden=!!data.history.length;
+    $('journal').replaceChildren(...data.history.map(row=>{
+        const li=document.createElement('li'),heading=document.createElement('div'),label=document.createElement('strong'),duration=document.createElement('span'),details=document.createElement('small');
+        heading.className='row';
+        label.textContent=(row.scope==='browser'?'Браузер':'Windows')+(row.ok?' · Готово':' · Остановлено');
+        if(!row.ok) label.className='bad';
+        duration.textContent=row.ms+' мс';
+        details.textContent=new Date(row.at).toLocaleTimeString('ru')+'  '+row.actions.join(' → ')+(row.error?' · '+row.error:'');
+        heading.append(label,duration);li.append(heading,details);return li;
+    }));
+}
+async function refresh(){render(await command('status'))}
+function on(id,fn){
+    $(id).onclick=async()=>{
+        try{feedback();resetCopy();await fn()}catch(err){feedback(err.message,true)}
+    };
+}
+async function choose(pc){
+    $('pc').setAttribute('aria-pressed',String(pc));
+    $('web').setAttribute('aria-pressed',String(!pc));
+    $('desktop').hidden=!pc;
+    $('browser').hidden=pc;
+    showReply();
+    await refresh();
+    if(pc&&!$('grant').hidden)await windows();
+}
+async function copy(pc){
+    if(pc&&!token)throw Error('Для нового ключа остановите текущее подключение');
+    const base=location.origin;
+    const steps=JSON.stringify({scope:pc?'desktop':'browser',steps:[{action:'observe'}]});
+    const note=['Tabrin. POST '+base+'/api/quick'+(pc?'':suffix),'Content-Type: application/json',
+        ...(pc?['Authorization: Bearer '+token]:[]),steps,
+        'Передавайте последовательность в steps. Для click, wait и fill указывайте точные name, role или test_id. Для fill задайте value. Не повторяйте действия при потере ответа.',
+        pc?'Первая команда focus активирует выбранное окно. Команда read получает текст элемента. Снимок по запросу GET '+base+'/api/desktop/screenshot с тем же заголовком Authorization.':'Переход через navigate с url. Снимок по запросу GET '+base+'/api/screenshot'+suffix,
+        'Схема '+base+'/docs'].join('\n');
+    try{await navigator.clipboard.writeText(note);feedback('Подключение скопировано')}
+    catch{ $('text').value=note;$('text').hidden=false;$('text').select();feedback('Скопируйте выделенный текст') }
+}
+on('web',()=>choose(false));on('pc',()=>choose(true));on('refresh',windows);
+on('monitor',()=>{location.href='/'+suffix+'#monitor'});
+$('windows').onchange=()=>{$('connect').disabled=!$('windows').value};
+on('connect',async()=>{
+    if(pending||!$('windows').value)return;
+    pending=true;
+    try{const c=await command('connect',{hwnd:Number($('windows').value)});token=c.token;await refresh()}finally{pending=false}
+});
+on('stop',async()=>{await command('stop');token='';showReply();await refresh();await windows();feedback('Доступ остановлен')});
+on('copy',()=>copy(true));on('webCopy',()=>copy(false));
+on('check',async()=>{
+    const r=await post('/api/quick'+suffix,{steps:[{action:'observe'}]});
+    feedback(r.ok?'Элементов на странице — '+r.steps[0].elements.length:r.error,!r.ok);
+    await refresh();
+});
+async function poll(){
+    if(!document.hidden){try{await refresh()}catch{feedback('Нет связи с Tabrin',true)}}
+    setTimeout(poll,1000);
+}
+poll();
+</script>
+</html>

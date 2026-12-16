@@ -1,0 +1,298 @@
+import ctypes as c
+from ctypes import wintypes as w
+from dataclasses import dataclass
+from pathlib import Path
+from threading import Event, Thread
+from time import monotonic, sleep
+
+from comtypes import COMError
+from comtypes.client import CreateObject, GetModule
+
+
+user = c.WinDLL("user32", use_last_error=True)
+kernel = c.WinDLL("kernel32", use_last_error=True)
+user.SetThreadDpiAwarenessContext(c.c_void_p(-4))
+user.WindowFromPoint.argtypes = [w.POINT]
+user.WindowFromPoint.restype = w.HWND
+user.GetAncestor.argtypes = [w.HWND, w.UINT]
+user.GetAncestor.restype = w.HWND
+user.GetForegroundWindow.restype = w.HWND
+user.FindWindowW.restype = w.HWND
+kernel.OpenProcess.restype = w.HANDLE
+kernel.CloseHandle.argtypes = [w.HANDLE]
+kernel.QueryFullProcessImageNameW.argtypes = [w.HANDLE, w.DWORD, w.LPWSTR, c.POINTER(w.DWORD)]
+kernel.CreateMutexW.restype = w.HANDLE
+uia = GetModule("UIAutomationCore.dll")
+automation = CreateObject(uia.CUIAutomation, interface=uia.IUIAutomation)
+stopped = Event()
+
+
+def require(condition, reason):
+    if not condition:
+        raise RuntimeError(reason)
+
+
+def watch_escape(done):
+    while not done.wait(0.015):
+        if user.GetAsyncKeyState(0x1B) & 0x8000:
+            stopped.set()
+
+
+def guard():
+    require(not stopped.is_set() and not user.GetAsyncKeyState(0x1B) & 0x8000, "Остановлено по Esc")
+
+
+def wait_for(check, reason, seconds=6):
+    deadline = monotonic() + seconds
+    while monotonic() < deadline:
+        guard()
+        try:
+            result = check()
+            if result:
+                return result
+        except COMError:
+            pass
+        sleep(0.08)
+    raise RuntimeError(reason)
+
+
+def foreground():
+    return user.GetForegroundWindow()
+
+
+def process(hwnd):
+    pid = w.DWORD()
+    user.GetWindowThreadProcessId(hwnd, c.byref(pid))
+    handle = kernel.OpenProcess(0x1000, False, pid.value)
+    if not handle:
+        return ""
+    try:
+        size = w.DWORD(1024)
+        buf = c.create_unicode_buffer(size.value)
+        if kernel.QueryFullProcessImageNameW(handle, 0, buf, c.byref(size)):
+            return Path(buf.value).name.lower()
+        return ""
+    finally:
+        kernel.CloseHandle(handle)
+
+
+def title(hwnd):
+    buf = c.create_unicode_buffer(256)
+    user.GetWindowTextW(hwnd, buf, 256)
+    return buf.value
+
+
+def focused_process(*names):
+    hwnd = foreground()
+    return hwnd if hwnd and process(hwnd) in names else None
+
+
+def find(hwnd, prop, value):
+    root = automation.ElementFromHandle(hwnd)
+    matches = root.FindAll(uia.TreeScope_Descendants, automation.CreatePropertyCondition(prop, value))
+    return [matches.GetElement(i) for i in range(matches.Length)]
+
+
+def bounds(element):
+    r = element.CurrentBoundingRectangle
+    return r.left, r.top, r.right, r.bottom
+
+
+def at_point(x, y, runtime):
+    element = automation.ElementFromPoint(uia.tagPOINT(x, y))
+    for _ in range(7):
+        if not element:
+            break
+        if tuple(element.GetRuntimeId()) == runtime:
+            return True
+        element = automation.RawViewWalker.GetParentElement(element)
+    return False
+
+
+@dataclass
+class Control:
+    hwnd: int
+    element: object
+    name: str
+    role: str
+    rect: tuple
+    runtime: tuple
+    pid: int
+
+    @classmethod
+    def from_element(cls, hwnd, element, role="button", label=None):
+        require(not element.CurrentIsPassword, "Поле с защищённым вводом")
+        return cls(
+            hwnd,
+            element,
+            label or element.CurrentName,
+            role,
+            bounds(element),
+            tuple(element.GetRuntimeId()),
+            element.CurrentProcessId,
+        )
+
+    def verify(self, x, y):
+        guard()
+        left, top, right, bottom = self.rect
+        require(left <= x < right and top <= y < bottom, "Точка вне элемента")
+        e = self.element
+        require(
+            e.CurrentProcessId == self.pid
+            and tuple(e.GetRuntimeId()) == self.runtime
+            and bounds(e) == self.rect,
+            "Элемент изменился",
+        )
+        require(
+            e.CurrentIsEnabled and not e.CurrentIsOffscreen and not e.CurrentIsPassword, "Элемент недоступен"
+        )
+        under = user.WindowFromPoint(w.POINT(x, y))
+        require(under and user.GetAncestor(under, 2) == self.hwnd, "Окно перекрыто")
+        require(at_point(x, y, self.runtime), "Windows нашла другую цель под указателем")
+
+
+def start_button():
+    bar = user.FindWindowW("Shell_TrayWnd", None)
+    require(bar and process(bar) == "explorer.exe", "Нет панели задач")
+    items = find(bar, uia.UIA_AutomationIdPropertyId, "StartButton")
+    require(len(items) == 1, "Не найдена единственная кнопка Пуск")
+    return Control.from_element(bar, items[0])
+
+
+class Mouse(c.Structure):
+    _fields_ = [
+        ("dx", w.LONG),
+        ("dy", w.LONG),
+        ("data", w.DWORD),
+        ("flags", w.DWORD),
+        ("time", w.DWORD),
+        ("extra", c.c_size_t),
+    ]
+
+
+class Keyboard(c.Structure):
+    _fields_ = [
+        ("key", w.WORD),
+        ("scan", w.WORD),
+        ("flags", w.DWORD),
+        ("time", w.DWORD),
+        ("extra", c.c_size_t),
+    ]
+
+
+class Payload(c.Union):
+    _fields_ = [("mouse", Mouse), ("keyboard", Keyboard)]
+
+
+class Input(c.Structure):
+    _anonymous_ = ("payload",)
+    _fields_ = [("kind", w.DWORD), ("payload", Payload)]
+
+
+def desktop_bounds():
+    return tuple(user.GetSystemMetrics(k) for k in (76, 77, 78, 79))
+
+
+def absolute_axis(point, origin, size):
+    require(origin <= point < origin + size, "Точка вне рабочего стола")
+    return ((point - origin) * 65536 + 32768) // size
+
+
+def key_event(vk, up=False):
+    return Input(kind=1, keyboard=Keyboard(vk, 0, 2 if up else 0))
+
+
+class NativeInput:
+    def __enter__(self):
+        c.set_last_error(0)
+        self.mutex = kernel.CreateMutexW(None, False, "Local\\TabrinDesktopDemo")
+        if self.mutex and c.get_last_error() == 183:
+            kernel.CloseHandle(self.mutex)
+            raise RuntimeError("Управление уже занято")
+        require(self.mutex, "Не удалось получить управление")
+        self.done = Event()
+        self.watcher = Thread(target=watch_escape, args=(self.done,), daemon=True)
+        self.watcher.start()
+        return self
+
+    def __exit__(self, *_):
+        self.done.set()
+        self.watcher.join()
+        kernel.CloseHandle(self.mutex)
+
+    def _send(self, events):
+        guard()
+        require(
+            not any(user.GetAsyncKeyState(key) & 0x8000 for key in (1, 2, 16, 17, 18, 91, 92)),
+            "Отпустите кнопки мыши и клавиши-модификаторы",
+        )
+        count = len(events)
+        sent = user.SendInput(count, (Input * count)(*events), c.sizeof(Input))
+        require(sent == count, "Ввод не подтверждён, повтор отключён")
+
+    def click(self, control, x, y):
+        left, top, width, height = desktop_bounds()
+        dx, dy = absolute_axis(x, left, width), absolute_axis(y, top, height)
+        control.verify(x, y)
+        self._send(
+            [Input(mouse=Mouse(dx, dy, 0, 0xC001)), Input(mouse=Mouse(flags=2)), Input(mouse=Mouse(flags=4))]
+        )
+
+    def fill_empty(self, control, text):
+        guard()
+        pattern = control.element.GetCurrentPattern(uia.UIA_ValuePatternId)
+        require(pattern, "Редактор не поддерживает адресный ввод")
+        field = pattern.QueryInterface(uia.IUIAutomationValuePattern)
+        require(
+            not field.CurrentIsReadOnly
+            and not field.CurrentValue
+            and control.hwnd == foreground()
+            and control.element.CurrentHasKeyboardFocus,
+            "Редактор сменился или уже содержит текст",
+        )
+        field.SetValue(text)
+
+    def stroke(self, control, points, *, fast=False):
+        require(
+            2 <= len(points) <= 512 and control.hwnd == foreground(),
+            "Нет активной области рисования",
+        )
+        left, top, width, height = desktop_bounds()
+        x0, y0, x1, y1 = control.rect
+        require(
+            all(x0 + 12 < x < x1 - 12 and y0 + 12 < y < y1 - 12 for x, y in points), "Выход за край холста"
+        )
+        control.verify(*points[0])
+
+        def move(x, y):
+            return Input(mouse=Mouse(absolute_axis(x, left, width), absolute_axis(y, top, height), 0, 0xE001))
+
+        self._send([move(*points[0])])
+        sleep(0.012 if fast else 0.025)
+        control.verify(*points[0])
+        require(foreground() == control.hwnd, "Окно потеряло фокус")
+        try:
+            self._send([Input(mouse=Mouse(flags=2))])
+            sleep(0.008 if fast else 0.015)
+            for index, (x, y) in enumerate(points[1:]):
+                guard()
+                require(
+                    foreground() == control.hwnd
+                    and user.GetAncestor(user.WindowFromPoint(w.POINT(x, y)), 2) == control.hwnd,
+                    "Рисование прервано из-за смены окна",
+                )
+                if index % 20 == 0:
+                    require(bounds(control.element) == control.rect, "Область рисования сдвинулась")
+                event = move(x, y)
+                require(
+                    user.SendInput(1, c.byref(event), c.sizeof(Input)) == 1, "Не удалось переместить мышь"
+                )
+                sleep(0.0015 if fast else 0.005)
+        finally:
+            release = Input(mouse=Mouse(flags=4))
+            require(user.SendInput(1, c.byref(release), c.sizeof(Input)) == 1, "Не удалось отпустить мышь")
+
+    def new_window(self, hwnd):
+        require(hwnd == focused_process("notepad.exe"), "Блокнот потерял фокус")
+        keys = [0x11, 0x10, 0x4E]
+        self._send([key_event(key) for key in keys] + [key_event(key, up=True) for key in reversed(keys)])
