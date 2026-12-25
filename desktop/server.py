@@ -13,6 +13,8 @@ from pydantic import BaseModel, ConfigDict, Field
 import app as tabrin
 from .feed import CaptureReplies, FeedQuery, LatestReply, browser_reply
 from .quick import Plan, run_browser
+from . import skydrive
+from .sky_agent import Answer, Approval, take
 
 
 app = tabrin.app
@@ -27,6 +29,9 @@ grant = None
 class Choice(BaseModel):
     model_config = ConfigDict(extra="forbid")
     hwnd: int = Field(gt=0, le=0xFFFFFFFF)
+    mask_screenshots: bool = Field(default=False, strict=True)
+    mask_vision: bool = Field(default=False, strict=True)
+    allow_password: bool = Field(default=False, strict=True)
 
 
 class DisplayChoice(BaseModel):
@@ -112,6 +117,81 @@ async def panel():
     )
 
 
+@app.get("/skydrive")
+@app.get("/skydrive.js")
+async def sky_panel(request: Request):
+    script = request.url.path.endswith(".js")
+    return FileResponse(
+        Path(__file__).with_name("skydrive.js" if script else "skydrive.html"),
+        media_type="text/javascript" if script else "text/html",
+        headers={
+            "X-Frame-Options": "DENY",
+            "Content-Security-Policy": "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'",
+        },
+    )
+
+
+@app.post("/api/skydrive/models")
+async def sky_models(request: Request, provider: str = "dream"):
+    protect(request)
+    if provider not in ("dream", "ollama"):
+        raise HTTPException(400, "Неизвестный провайдер")
+    try:
+        return {"models": await skydrive.models(provider)}
+    except RuntimeError as error:
+        raise HTTPException(503, str(error)) from None
+
+
+@app.post("/api/skydrive/run")
+async def sky_run(request: Request, task: skydrive.Task | Approval | Answer):
+    protect(request)
+    if grant is not None or "desktop" in locks:
+        raise HTTPException(409, "Управление Windows уже занято")
+    resume = None
+    if isinstance(task, (Approval, Answer)):
+        try:
+            resume = take(task.token, task.answer if isinstance(task, Answer) else None)
+        except RuntimeError as error:
+            raise HTTPException(409, str(error)) from None
+        if isinstance(task, Approval) and not task.approve:
+            return {"cancelled": True}
+        task = resume.task
+    locks.update(("desktop", "skydrive"))
+    try:
+        return await skydrive.run(task, worker, app.state.chromium, tabrin.BASE_URL, request.is_disconnected, resume)
+    finally:
+        try:
+            await worker(lambda: None)
+        finally:
+            locks.difference_update(("desktop", "skydrive"))
+
+
+@app.post("/api/skydrive/stop")
+async def sky_stop(request: Request):
+    protect(request)
+    if "skydrive" in locks:
+        from .win_ui import stopped
+
+        stopped.set()
+    return {"ok": True}
+
+
+@app.get("/desktop/bench")
+async def bench():
+    return FileResponse(
+        Path(__file__).with_name("bench.html"),
+        headers={
+            "X-Frame-Options": "DENY",
+            "Content-Security-Policy": "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; frame-ancestors 'none'",
+        },
+    )
+
+
+@app.get("/desktop/bench.js")
+async def bench_script():
+    return FileResponse(Path(__file__).with_name("bench.js"), media_type="text/javascript")
+
+
 @app.get("/desktop/agent-view.js")
 async def agent_view():
     return FileResponse(Path(__file__).with_name("agent_view.js"), media_type="text/javascript")
@@ -167,8 +247,10 @@ async def connect(request: Request, choice: Choice | DisplayChoice):
         if isinstance(choice, DisplayChoice):
             target = await worker(lambda: monitor_backend().Monitor(choice.monitor))
         else:
-            target = await worker(lambda: win_backend().Window(choice.hwnd))
+            target = await worker(lambda: win_backend().Window(**choice.model_dump()))
     except Exception as error:
+        if isinstance(choice, Choice) and choice.allow_password:
+            raise HTTPException(409, "Выберите окно с одним видимым доступным полем пароля") from error
         raise HTTPException(409, "Выбранное окно или монитор недоступны") from error
     if active() or "desktop" in locks:
         raise HTTPException(409, "Подключение уже занято")
@@ -206,8 +288,43 @@ async def status(request: Request):
         "window": current["target"].info if current else None,
         "seconds": max(0, int(current["until"] - monotonic())) if current else 0,
         "running": "desktop" in locks,
+        "window_privacy": True,
         "history": list(history),
     }
+
+
+@app.post("/api/desktop/password")
+async def fill_password(request: Request):
+    current = authorize(request)
+    target = current["target"]
+    if "monitor" in target.info or not target.info.get("allow_password"):
+        raise HTTPException(403, "Требуется разовое разрешение для выбранного окна")
+    if request.headers.get("content-type", "").split(";")[0].strip().lower() != "text/plain":
+        raise HTTPException(415, "Нужен текст в UTF-8")
+    if "desktop" in locks:
+        raise HTTPException(409, "Идёт другое действие")
+    locks.add("desktop")
+    try:
+        body = bytearray()
+        async for part in request.stream():
+            if len(body) + len(part) > 4096:
+                raise HTTPException(413, "Слишком длинное значение")
+            body.extend(part)
+        try:
+            value = body.decode("utf-8")
+        except UnicodeError:
+            raise HTTPException(400, "Неверная кодировка") from None
+        if not value or any(char in value for char in "\x00\r\n"):
+            raise HTTPException(400, "Нужно одно непустое значение")
+        if active() is not current:
+            raise HTTPException(403, "Доступ отозван")
+        try:
+            await worker(target.fill_password, value, lambda: active() is current)
+        except Exception:
+            raise HTTPException(409, "Проверьте фокус и поле пароля. Не повторяйте ввод автоматически") from None
+        return {"ok": True, "input_sent": True}
+    finally:
+        locks.discard("desktop")
 
 
 @app.get("/api/desktop/screenshot")

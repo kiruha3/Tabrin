@@ -6,12 +6,8 @@ from io import BytesIO
 import mss
 from PIL import Image
 
-from .win_ui import Control, automation, foreground, guard, process, require, title, uia, user
+from .win_ui import Control, automation, dwm, foreground, frame_rect, guard, process, require, title, uia, user
 from .window import DesktopTarget, Window, windows
-
-
-dwm = c.WinDLL("dwmapi")
-dwm.DwmGetWindowAttribute.argtypes = [w.HWND, w.DWORD, c.c_void_p, w.DWORD]
 
 
 def displays():
@@ -29,13 +25,6 @@ def displays():
             }
             for index, m in enumerate(capture.monitors[1:], 1)
         ]
-
-
-def frame_rect(hwnd):
-    rect = w.RECT()
-    if dwm.DwmGetWindowAttribute(hwnd, 9, c.byref(rect), c.sizeof(rect)) != 0:
-        require(user.GetWindowRect(hwnd, c.byref(rect)), "Нет границ окна")
-    return rect.left, rect.top, rect.right, rect.bottom
 
 
 class Monitor(DesktopTarget):

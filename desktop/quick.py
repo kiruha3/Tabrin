@@ -55,6 +55,9 @@ class Step(BaseModel):
 
     target: str | None = Field(default=None, min_length=1, max_length=200)
     sample: str | None = Field(default=None, min_length=1, max_length=60)
+    stream: bool = Field(default=False, strict=True)
+    fps: int = Field(default=10, ge=1, le=60, strict=True)
+    max_frames: int = Field(default=1, ge=1, le=120, strict=True)
     area: tuple[int, int, int, int] | None = None
     expect: ExpectedElement | None = None
 
@@ -71,8 +74,21 @@ class Plan(BaseModel):
     def validate_steps(self):
         for s in self.steps:
             a = s.action
+            if "stream" in s.model_fields_set and not (
+                a in {"locate", "visual_click"} and s.target and not s.sample and not s.selector()
+            ):
+                raise ValueError("Для потока Dexter укажите только текстовую цель без образца и селектора")
+            if s.stream and ("max_frames" in s.model_fields_set or s.fps > 30):
+                raise ValueError("Для потока Dexter задайте до 30 кадр/с и timeout_ms вместо max_frames")
+            if not s.stream and {"fps", "max_frames"} & s.model_fields_set and not (
+                a in {"locate", "visual_click"} and s.sample
+            ):
+                raise ValueError("Частоту и лимит кадров можно задать только для поиска по образцу")
             if a in VISUAL:
-                allowed = {"action", "name", "role", "test_id", "area", "target", "sample", "timeout_ms", "expect"}
+                allowed = {
+                    "action", "name", "role", "test_id", "area", "target", "sample",
+                    "timeout_ms", "expect", "fps", "max_frames", "stream",
+                }
                 if self.scope != "desktop" or s.model_fields_set - allowed:
                     raise ValueError("Визуальная команда требует окно Windows")
                 if s.area and (min(s.area[:2]) < 0 or min(s.area[2:]) < 8):

@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Проверка мыши</title>
+<style>
+*{box-sizing:border-box}
+:root{color-scheme:light;--green:#10594d;--ink:#172e2b;--muted:#546b66;--line:#d5e4de}
+body{margin:0;background:#f3f7f5;color:var(--ink);font:16px/1.45 system-ui,sans-serif}
+main{width:min(1360px,94%);margin:clamp(16px,3vh,40px) auto}
+header,nav,.row,.brand,.status{display:flex;align-items:center;gap:12px}
+header,.row{justify-content:space-between}
+.brand{font-weight:700;color:var(--green);font-size:19px;letter-spacing:-.03em}
+.brand svg{height:28px;width:28px}
+nav{gap:4px;padding:4px;background:#e4eeea;border-radius:12px}
+button{color:inherit;font:inherit;cursor:pointer;border:none}
+nav button,#reset{background:transparent;font-size:14px;font-weight:600;border-radius:9px;padding:9px 16px}
+nav button[aria-pressed=true],#reset{color:var(--green);background:white;box-shadow:0 1px 3px #18342a18}
+#reset{border:1px solid var(--line);display:flex;align-items:center;gap:8px}
+nav button:hover,#reset:hover{background:#fbfffd}
+h1{font-size:clamp(22px,2.4vw,36px);line-height:1.2;letter-spacing:-.04em;margin:0}
+p{margin:6px 0 0;color:var(--muted)}
+.row{margin:clamp(20px,3vh,38px) 0 18px;gap:8px;flex-wrap:wrap}
+.status{color:var(--green);font-size:14px;font-weight:650;background:#e3f2eb;padding:8px 14px;border-radius:22px;gap:8px}
+.status:before{content:'';width:8px;height:8px;border-radius:50%;background:#19956c}
+.status.bad{background:#ffe9e2;color:#8e3223}.status.bad:before{background:#c75435}
+#field{border:1px solid #c9ded6;position:relative;isolation:isolate;overflow:hidden;border-radius:20px;touch-action:none;user-select:none;
+height:clamp(340px,calc(100dvh - 362px),820px);background-color:#fff;background-image:radial-gradient(#dce9e4 1px,transparent 1px);background-size:18px 18px}
+.goal{position:absolute;transform:translate(-50%,-50%);background:var(--green);color:white;display:grid;place-items:center;
+font-size:clamp(38px,5vw,68px);font-weight:650;width:clamp(98px,13vw,174px);height:clamp(80px,13vh,125px);border-radius:18px;box-shadow:0 5px 0 #063b33}
+.goal:focus-visible,button:focus-visible{outline:3px solid #e48a35;outline-offset:4px}
+.goal.done{background:#d9f4e7;color:var(--green);box-shadow:inset 0 0 0 2px #64b392}
+.goal.done:after{content:"✓";position:absolute;right:9px;top:3px;font-size:20px}
+#field[data-mode=stream] .goal{width:min(35%,190px);height:84px;font-size:clamp(20px,3vw,34px);top:50%;left:23%}
+#field[data-mode=stream] .goal.moved{left:77%}
+#field svg{width:100%;height:100%;position:absolute;inset:0;pointer-events:none;overflow:visible}
+#field text{font:600 16px system-ui,sans-serif;fill:var(--muted)}
+#field[data-mode=slider],#field[data-mode=path]{cursor:crosshair}
+#metrics{display:grid;grid-template-columns:repeat(4,1fr);margin:18px 0 12px;border:1px solid var(--line);border-radius:16px;background:white;padding:18px 0}
+#metrics div{padding:0 9%;border-left:1px solid var(--line)}
+#metrics div:first-child{border:0}
+dt,footer{font-size:14px;color:var(--muted)}
+dd{margin:4px 0 0;font-weight:650;font-size:clamp(19px,2vw,29px);font-variant-numeric:tabular-nums;letter-spacing:-.03em}
+footer{display:flex;gap:14px;flex-wrap:wrap;justify-content:space-between}
+#log{color:var(--green);font-weight:600}
+@media(max-width:780px){
+header{flex-wrap:wrap}nav{width:100%;justify-content:space-evenly;order:3}nav button{padding:8px 6px}
+#metrics{grid-template-columns:1fr 1fr;gap:12px 0}#metrics div:nth-child(3){border:0}
+#field{height:clamp(310px,46vh,520px)}.goal{width:21vw;height:18vw;max-height:98px}
+p{font-size:14px}footer{font-size:12px}}
+</style>
+<main>
+<header>
+<div class="brand"><svg viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="9" fill="#10594d"/><path d="M8 8l17 7-7 3-3 7z" fill="#beffe0"/></svg>Проверка мыши</div>
+<nav aria-label="Задание">
+<button data-test="buttons">Кнопки</button><button data-test="canvas">Canvas</button><button data-test="slider">Ползунок</button><button data-test="path">Дорожка</button><button data-test="stream">Поток</button>
+</nav>
+<button id="reset"><svg aria-hidden="true" width="17" height="17" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 3v6h6M3 9a7 7 0 1 1 1 5"/></svg>Заново</button>
+</header>
+<div class="row"><div><h1></h1><p id="guide"></p></div><div class="status" role="status"><span id="state"></span></div></div>
+<div id="field" data-mode="buttons" role="group" aria-label="Поле задания"></div>
+<dl id="metrics"></dl>
+<footer><span id="log"></span><span>Отсчёт с появления поля · R — начать заново</span></footer>
+</main>
+<script src="/desktop/bench.js"></script>
+</html>

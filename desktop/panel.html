@@ -22,6 +22,12 @@ nav button{flex:1;background:none;border:0;padding:8px 4px;color:#526963}
 nav button[aria-pressed=true]{background:white;box-shadow:0 1px 5px #163a2720;color:#14614f}
 select{max-width:100%;width:100%;text-overflow:ellipsis;margin-bottom:12px}
 #window{margin-top:12px;overflow-wrap:anywhere}
+fieldset{margin:4px 0 16px;padding:12px 14px;border:1px solid #dce7e1;border-radius:10px}
+legend{font-weight:650;padding:0 6px}
+fieldset label{display:flex;align-items:flex-start;gap:8px;margin-bottom:8px}
+fieldset input{accent-color:#14614f;width:16px;height:16px;margin:3px 0 0;flex:none}
+fieldset small{display:block;line-height:1.45}
+#passwordOption{border-top:1px solid #dce7e1;padding-top:12px;margin:12px 0 4px}
 #stop{color:#922f29;border-color:#e9bebd}#stop:hover{background:#fff4f4}
 #feedback{margin:12px 0 0;overflow-wrap:anywhere}
 #journal{padding:0;list-style:none;margin:12px 0 0;max-height:210px;overflow:auto}
@@ -36,7 +42,7 @@ aside{margin-top:18px;font-size:13px;color:#526963}
 @media(max-width:760px){.grid{grid-template-columns:1fr}section{padding:14px}main{margin:14px auto}}
 </style>
 <main>
-<header><a id="back" href="/">← Tabrin</a><h1>Быстрые команды</h1><span id="badge">Windows отключена</span></header>
+<header><a id="back" href="/">← Tabrin</a><h1>Быстрые команды</h1><a href="/skydrive">Skydrive</a><span id="badge">Windows отключена</span></header>
 <div class="grid">
 <section>
 <nav><button id="web" aria-pressed="true">Браузер</button><button id="monitor">Весь монитор ↗</button><button id="pc" aria-pressed="false">Окно Windows</button></nav>
@@ -50,10 +56,19 @@ aside{margin-top:18px;font-size:13px;color:#526963}
 <p>Агент сможет читать элементы, запрашивать снимок окна, нажимать кнопки и вводить текст. Агент сможет вывести выбранное окно на передний план.</p>
 <div id="grant">
 <select id="windows" aria-label="Окно Windows"></select>
+<fieldset id="privacy" hidden>
+<legend>Защита полей пароля</legend>
+<label><input id="maskScreenshots" type="checkbox" checked>Снимки агенту с маской</label>
+<label><input id="maskVision" type="checkbox" checked>Визуальный поиск и Dexter с маской</label>
+<small>Если снять галочку, при наличии поля пароля эта функция не получит кадр. Маска закрывает поля, которые Windows помечает как защищённые.</small>
+<label id="passwordOption"><input id="allowPassword" type="checkbox">Разрешить агенту один ввод пароля</label>
+<small>Только в единственное видимое поле пароля этого окна. Ввод заменит его содержимое. Кнопку входа агент нажимает отдельно.</small>
+</fieldset>
 <div class="row"><button id="connect" class="primary" disabled>Разрешить на 10 минут</button><button id="refresh">Обновить</button></div>
 </div>
 <div id="connected" hidden>
 <strong id="window"></strong>
+<p id="protection" hidden></p>
 <p>Передайте подключение выбранному агенту. Ключ действует до отключения или истечения срока.</p>
 <div class="row"><button id="copy" class="primary">Скопировать подключение</button><button id="stop">Остановить</button></div>
 </div>
@@ -72,7 +87,7 @@ aside{margin-top:18px;font-size:13px;color:#526963}
 <h2>Что видит агент</h2>
 <agent-view id="agent-view"></agent-view>
 </section>
-<aside>Во время работы с Windows нажмите Esc для остановки. Закрытие этой вкладки не отзывает доступ. <a href="/docs" target="_blank" rel="noopener">Документация API</a></aside>
+<aside><a href="/desktop/bench" target="_blank" rel="noopener">Проверка мыши</a> · Во время работы с Windows нажмите Esc для остановки. Закрытие этой вкладки не отзывает доступ. <a href="/docs" target="_blank" rel="noopener">Документация API</a></aside>
 </main>
 <script src="/desktop/agent-view.js" type="module"></script>
 <script>
@@ -109,6 +124,12 @@ function showReply(){
 customElements.whenDefined('agent-view').then(showReply);
 function render(data){
     const win=data.window;
+    $('privacy').hidden=!data.window_privacy;
+    $('protection').hidden=!win||!('mask_screenshots' in win);
+    if(!$('protection').hidden){
+        const mode=enabled=>enabled?'с маской':'запрещены при наличии пароля';
+        $('protection').textContent='Снимки '+mode(win.mask_screenshots)+' · Кадры поиска '+mode(win.mask_vision)+' · Ввод пароля '+(win.allow_password?'разрешён один раз':'выключен');
+    }
     if(!win&&token){token='';resetCopy();feedback('Доступ остановлен')}
     showReply();
     $('grant').hidden=!!win;
@@ -152,6 +173,7 @@ async function copy(pc){
     const steps=JSON.stringify({scope:pc?'desktop':'browser',steps:[{action:'observe'}]});
     const note=['Tabrin. POST '+base+'/api/quick'+(pc?'':suffix),'Content-Type: application/json',
         ...(pc?['Authorization: Bearer '+token]:[]),steps,
+        ...(pc&&!$('protection').hidden?['При разовом разрешении пароль передавайте только в теле POST '+base+'/api/desktop/password с тем же ключом и Content-Type: text/plain (UTF-8). Не включайте пароль в JSON, URL, код, историю команд или логи. Не повторяйте ввод автоматически.']:[]),
         'Передавайте последовательность в steps. Для click, wait и fill указывайте точные name, role или test_id. Для fill задайте value. Не повторяйте действия при потере ответа.',
         pc?'Первая команда focus активирует выбранное окно. Команда read получает текст элемента. Снимок по запросу GET '+base+'/api/desktop/screenshot с тем же заголовком Authorization.':'Переход через navigate с url. Снимок по запросу GET '+base+'/api/screenshot'+suffix,
         'Схема '+base+'/docs'].join('\n');
@@ -160,11 +182,21 @@ async function copy(pc){
 }
 on('web',()=>choose(false));on('pc',()=>choose(true));on('refresh',windows);
 on('monitor',()=>{location.href='/'+suffix+'#monitor'});
-$('windows').onchange=()=>{$('connect').disabled=!$('windows').value};
+$('windows').onchange=()=>{$('connect').disabled=!$('windows').value;$('allowPassword').checked=false};
 on('connect',async()=>{
     if(pending||!$('windows').value)return;
     pending=true;
-    try{const c=await command('connect',{hwnd:Number($('windows').value)});token=c.token;await refresh()}finally{pending=false}
+    try{
+        const data={hwnd:Number($('windows').value)};
+        if(!$('privacy').hidden)Object.assign(data,{
+            mask_screenshots:$('maskScreenshots').checked,
+            mask_vision:$('maskVision').checked,
+            allow_password:$('allowPassword').checked
+        });
+        const c=await command('connect',data);
+        token=c.token;
+        await refresh();
+    }finally{pending=false;$('allowPassword').checked=false}
 });
 on('stop',async()=>{await command('stop');token='';showReply();await refresh();await windows();feedback('Доступ остановлен')});
 on('copy',()=>copy(true));on('webCopy',()=>copy(false));

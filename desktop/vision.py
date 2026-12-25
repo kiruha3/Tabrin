@@ -1,5 +1,3 @@
-import ctypes as c
-from ctypes import wintypes as w
 from os import environ
 from time import perf_counter, sleep
 
@@ -8,20 +6,12 @@ from PIL import ImageChops, ImageStat
 
 from .feed import LatestReply
 from .quick import elapsed
-from .win_ui import Control, InputSent, automation, guard, require, stopped, title, uia, user
-
-
-def cursor():
-    point = w.POINT()
-    require(user.GetCursorPos(c.byref(point)), "Не удалось проверить курсор")
-    return point.x, point.y
+from .window import capture_rect
+from .win_ui import Control, InputSent, automation, cursor, foreground, guard, require, stopped, title, uia
 
 
 def area_box(size, area):
-    width, height = size
-    x, y, dx, dy = area or (0, 0, width, height)
-    require(0 <= x < x + dx <= width and 0 <= y < y + dy <= height, "Область вне клиентской части окна")
-    return x, y, x + dx, y + dy
+    return capture_rect((0, 0, *size), area)
 
 
 def locate_sample(image, sample):
@@ -43,13 +33,46 @@ def locate_sample(image, sample):
     return x + w0 // 2, y + h0 // 2
 
 
-def verify_scene(window, box, image, point, mouse):
-    current_box, current = window.capture()
-    require(box == current_box, "Окно переместилось. Нажатие отменено")
+def same_patch(image, current, point, area=None):
     x, y = point
+    if area:
+        x -= area[0]
+        y -= area[1]
+    require(image.size == current.size and 0 <= x < image.width and 0 <= y < image.height, "Цель вне снимка")
     patch = max(0, x - 24), max(0, y - 24), min(x + 25, image.width), min(y + 25, image.height)
     diff = ImageChops.difference(image.crop(patch), current.crop(patch))
-    require(diff.getbbox() is None, "Изображение цели изменилось. Нажатие отменено")
+    return diff.getbbox() is None
+
+
+def verify_patch(image, current, point, area=None):
+    require(same_patch(image, current, point, area), "Изображение цели изменилось. Нажатие отменено")
+
+
+def predict_stream(dexter, image, target, stop, timeout, preview, *, capture, fps, valid):
+    started = perf_counter()
+    deadline = started + timeout
+    discarded = None
+    while True:
+        require(not stop.is_set() and valid() and perf_counter() < deadline, "Поток Dexter остановлен")
+        point, reference = dexter.locate(
+            image, target, stop, deadline - perf_counter(), preview, capture=capture, fps=fps, valid=valid
+        )
+        require(not stop.is_set() and valid() and perf_counter() < deadline, "Поток Dexter остановлен")
+        image = capture()
+        require(not stop.is_set() and valid() and perf_counter() < deadline, "Поток Dexter остановлен")
+        if same_patch(reference, image, point):
+            dexter.timing["stream_elapsed_ms"] = elapsed(started)
+            if discarded:
+                dexter.timing["discarded_prediction"] = discarded
+            return point, reference
+        require(discarded is None, "Цель снова изменилась. Нажатие отменено")
+        discarded = dict(dexter.timing, point=point)
+
+
+def verify_scene(window, box, image, point, mouse, area=None):
+    current_box, current = window.capture(area=area)
+    require(box == current_box, "Окно переместилось. Нажатие отменено")
+    verify_patch(image, current, point, area)
     require(cursor() == mouse, "Курсор был перемещён. Нажатие отменено")
 
 
@@ -78,7 +101,7 @@ class Vision:
             self.dexter.close()
             self.dexter = None
 
-    def predict(self, image, step, valid):
+    def predict(self, image, step, valid, *, capture=None):
         require(environ.get("TABRIN_DEXTER") == "1", "Dexter отключён. Запустите сервер с -Dexter")
         if not self.dexter:
             try:
@@ -93,25 +116,66 @@ class Vision:
 
         start = perf_counter()
         timeout = step.timeout_ms / 1000 if "timeout_ms" in step.model_fields_set else 6
+        if step.stream:
+            require(capture is not None, "Нужен источник кадров Dexter")
+            return predict_stream(
+                self.dexter, image, step.target.strip(), stopped, timeout, preview, capture=capture, fps=step.fps, valid=valid
+            )
         return self.dexter.locate(image, step.target.strip(), stopped, timeout, preview)
 
-    def resolve(self, window, image, area, step, valid):
+    def resolve(self, window, box, image, area, step, valid, timing, captured_at, mouse):
         left, top = area[:2]
-        crop = image.crop(area)
         if step.sample:
             key = window.hwnd, window.pid, step.sample
             sample = self.samples.get(key)
             require(sample is not None, "Образец не записан для этого окна")
-            match = locate_sample(crop, sample)
-            if match:
-                return (left + match[0], top + match[1]), "sample"
+            deadline = captured_at + step.timeout_ms / 1000
+            for count in range(1, step.max_frames + 1):
+                if step.max_frames > 1:
+                    timing.update(frames=count, fps_limit=step.fps)
+                match = locate_sample(image, sample)
+                if match:
+                    return (left + match[0], top + match[1]), "sample", image
+                due = captured_at + 1 / step.fps
+                if count == step.max_frames or due >= deadline:
+                    break
+                guard()
+                require(valid(), "Доступ отозван")
+                stopped.wait(max(0, due - perf_counter()))
+                guard()
+                require(valid(), "Доступ отозван")
+                captured_at = perf_counter()
+                if captured_at >= deadline:
+                    break
+                current_box, image = window.capture(area=step.area)
+                timing["capture_ms"] = round(timing["capture_ms"] + elapsed(captured_at), 1)
+                require(current_box == box, "Окно переместилось во время поиска")
         require(step.target, "Цель не найдена")
         require(valid(), "Доступ отозван")
-        x, y = self.predict(crop, step, valid)
-        return (left + x, top + y), "dexter"
+        if step.stream:
+            def active():
+                guard()
+                require(foreground() == window.hwnd, "Окно потеряло фокус во время потока")
+                require(cursor() == mouse, "Курсор был перемещён")
+                return valid()
+
+            def capture():
+                require(active(), "Доступ отозван")
+                current_box, fresh = window.capture(area=step.area)
+                require(current_box == box, "Окно переместилось во время потока")
+                require(active(), "Доступ отозван")
+                return fresh
+
+            require(active(), "Доступ отозван")
+            (x, y), image = self.predict(image, step, active, capture=capture)
+            require(active(), "Доступ отозван")
+        else:
+            x, y = self.predict(image, step, valid)
+        return (left + x, top + y), "dexter", image
 
     def run(self, window, native, step, valid):
         require("tabrin" not in title(window.hwnd).casefold(), "Управление панелью Tabrin недоступно")
+        step_start = perf_counter()
         expected = step.expect.model_dump(exclude_none=True) if step.expect else None
         if expected:
             require(not window.elements(expected, 1), "Ожидаемый элемент уже существует. Нажатие отменено")
@@ -134,19 +198,21 @@ class Vision:
         else:
             require(step.sample or step.target, "Цель не найдена")
             capture_start = perf_counter()
-            box, image = window.capture()
-            area = area_box(image.size, step.area)
+            box, image = window.capture(area=step.area)
+            area = area_box((box[2] - box[0], box[3] - box[1]), step.area)
             timing["capture_ms"] = elapsed(capture_start)
         if step.action == "remember":
             require(max(step.area[2:]) <= 256, "Образец больше 256 × 256")
-            sample = image.crop(area)
+            sample = image
             require(max(ImageStat.Stat(sample).stddev) >= 10, "Недостаточно деталей для поиска")
             key = window.hwnd, window.pid, step.sample
             require(key in self.samples or len(self.samples) < 32, "Лимит образцов для этого подключения")
             self.samples[key] = sample
             return {"sample": step.sample, "size": sample.size, **timing}
         if image is not None:
-            point, source = self.resolve(window, image, area, step, valid)
+            point, source, image = self.resolve(window, box, image, area, step, valid, timing, capture_start, mouse)
+        if source == "dexter" and self.dexter:
+            timing.update(self.dexter.timing)
         timing["locate_ms"] = max(0, round(elapsed(start) - timing["capture_ms"], 1))
         x, y = point
         require(area[0] <= x < area[2] and area[1] <= y < area[3], "Цель вне указанной области")
@@ -158,18 +224,21 @@ class Vision:
         if step.action == "visual_click":
             require(not window.elements(expected, 1), "Интерфейс изменился до клика")
             if image is not None:
-                verify_scene(window, box, image, point, mouse)
+                verify_scene(window, box, image, point, mouse, step.area)
             px, py = box[0] + x, box[1] + y
             if not control:
                 control = Control.from_element(window.hwnd, automation.ElementFromPoint(uia.tagPOINT(px, py)))
             window.verify()
             require(valid() and window.client_box() == box and cursor() == mouse, "Нажатие отменено")
             native.click(control, px, py)
+            timing["sent_ms"] = elapsed(step_start)
+            sent = perf_counter()
             result["clicked"] = True
             try:
                 wait_effect(window, expected, valid, step.timeout_ms)
             except (RuntimeError, COMError, OSError) as exc:
                 raise InputSent("Клик отправлен, результат не подтверждён. Не повторяйте клик") from exc
+            timing["confirm_ms"] = elapsed(sent)
             result["verified"] = True
         timing["check_ms"] = elapsed(start)
         return {**result, **timing}

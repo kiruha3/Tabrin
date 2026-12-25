@@ -1,5 +1,6 @@
 param(
     [switch]$Install,
+    [switch]$Fast,
     [string]$Python = ''
 )
 
@@ -78,7 +79,11 @@ try {
         return
     }
     $env:HF_HUB_OFFLINE = '1'
-    & "$server\Scripts\python.exe" -B -m dexter_server.server serve --host 127.0.0.1 --port 8765 --device cuda:0
+    if ($Fast) {
+        & "$server\Scripts\python.exe" -B -m desktop.dexter_cuda
+    } else {
+        & "$server\Scripts\python.exe" -B -m dexter_server.server serve --host 127.0.0.1 --port 8765 --device cuda:0
+    }
     if ($LASTEXITCODE -ne 0) { throw 'Dexter server stopped.' }
 } finally {
     foreach ($name in $prior.Keys) { [Environment]::SetEnvironmentVariable($name, $prior[$name], 'Process') }

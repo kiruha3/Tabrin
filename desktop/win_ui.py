@@ -11,6 +11,14 @@ from comtypes.client import CreateObject, GetModule
 
 user = c.WinDLL("user32", use_last_error=True)
 kernel = c.WinDLL("kernel32", use_last_error=True)
+dwm = c.WinDLL("dwmapi")
+dwm.DwmGetWindowAttribute.argtypes = [w.HWND, w.DWORD, c.c_void_p, w.DWORD]
+gdi = c.WinDLL("gdi32")
+gdi.CreateRectRgn.restype = w.HANDLE
+gdi.DeleteObject.argtypes = [w.HANDLE]
+user.GetWindowRgn.argtypes = [w.HWND, w.HANDLE]
+user.GetWindow.argtypes = [w.HWND, w.UINT]
+user.GetWindow.restype = w.HWND
 user.SetThreadDpiAwarenessContext(c.c_void_p(-4))
 user.WindowFromPoint.argtypes = [w.POINT]
 user.WindowFromPoint.restype = w.HWND
@@ -25,6 +33,9 @@ kernel.CreateMutexW.restype = w.HANDLE
 uia = GetModule("UIAutomationCore.dll")
 automation = CreateObject(uia.CUIAutomation, interface=uia.IUIAutomation)
 stopped = Event()
+GWL_EXSTYLE = -20
+WS_EX_LAYERED = 0x80000
+WS_EX_TRANSPARENT = 0x20
 
 
 class InputSent(RuntimeError):
@@ -60,8 +71,32 @@ def wait_for(check, reason, seconds=6):
     raise RuntimeError(reason)
 
 
+def cursor():
+    point = w.POINT()
+    require(user.GetCursorPos(c.byref(point)), "Не удалось проверить курсор")
+    return point.x, point.y
+
+
 def foreground():
     return user.GetForegroundWindow()
+
+
+def frame_rect(hwnd):
+    rect = w.RECT()
+    if dwm.DwmGetWindowAttribute(hwnd, 9, c.byref(rect), c.sizeof(rect)) != 0:
+        require(user.GetWindowRect(hwnd, c.byref(rect)), "Нет границ окна")
+    return rect.left, rect.top, rect.right, rect.bottom
+
+
+def has_custom_shape(hwnd):
+    if user.GetWindowLongW(hwnd, GWL_EXSTYLE) & (WS_EX_LAYERED | WS_EX_TRANSPARENT):
+        return True
+    region = gdi.CreateRectRgn(0, 0, 0, 0)
+    require(region, "Не удалось проверить форму окна")
+    try:
+        return bool(user.GetWindowRgn(hwnd, region))
+    finally:
+        gdi.DeleteObject(region)
 
 
 def process(hwnd):
@@ -105,7 +140,7 @@ def bounds(element):
 def at_point(x, y, runtime):
     element = automation.ElementFromPoint(uia.tagPOINT(x, y))
     for _ in range(7):
-        if not element:
+        if not element or element.CurrentIsPassword:
             break
         if tuple(element.GetRuntimeId()) == runtime:
             return True
@@ -251,6 +286,7 @@ class NativeInput:
             not field.CurrentIsReadOnly
             and not field.CurrentValue
             and control.hwnd == foreground()
+            and not control.element.CurrentIsPassword
             and control.element.CurrentHasKeyboardFocus,
             "Редактор сменился или уже содержит текст",
         )
@@ -275,6 +311,7 @@ class NativeInput:
         sleep(0.012 if fast else 0.025)
         control.verify(*points[0])
         require(foreground() == control.hwnd, "Окно потеряло фокус")
+        require(cursor() == points[0], "Курсор был перемещён. Захват отменён")
         try:
             self._send([Input(mouse=Mouse(flags=2))])
             sleep(0.008 if fast else 0.015)
@@ -287,11 +324,14 @@ class NativeInput:
                 )
                 if index % 20 == 0:
                     require(bounds(control.element) == control.rect, "Область рисования сдвинулась")
+                require(cursor() == points[index], "Курсор был перемещён. Рисование прервано")
                 event = move(x, y)
                 require(
                     user.SendInput(1, c.byref(event), c.sizeof(Input)) == 1, "Не удалось переместить мышь"
                 )
                 sleep(0.0015 if fast else 0.005)
+        except RuntimeError as error:
+            raise InputSent(str(error)) from error
         finally:
             release = Input(mouse=Mouse(flags=4))
             require(user.SendInput(1, c.byref(release), c.sizeof(Input)) == 1, "Не удалось отпустить мышь")

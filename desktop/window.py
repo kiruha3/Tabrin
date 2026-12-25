@@ -16,8 +16,11 @@ from .win_ui import (
     automation,
     bounds,
     desktop_bounds,
+    dwm,
     foreground,
+    frame_rect,
     guard,
+    has_custom_shape,
     key_event,
     process,
     require,
@@ -48,6 +51,69 @@ ROLES = {
 }
 KEYS = {"Tab": 9, "Enter": 13, "Space": 32, "ArrowLeft": 37, "ArrowUp": 38, "ArrowRight": 39, "ArrowDown": 40}
 UI_FIELDS = (30001, 30003, 30005, 30010, 30011, 30019, 30022)
+UIA_E_ELEMENTNOTAVAILABLE = c.c_int32(0x80040201).value
+GW_HWNDPREV = 3
+DWMWA_CLOAKED = 14
+
+
+def overlaps(first, second):
+    a, b, c, d = first
+    x, y, right, bottom = second
+    return a < right and b < bottom and x < c and y < d
+
+
+def check_uncovered(hwnd, box):
+    seen = {hwnd}
+    current = hwnd
+    while True:
+        c.set_last_error(0)
+        current = user.GetWindow(current, GW_HWNDPREV)
+        if not current:
+            require(not c.get_last_error(), "Не удалось проверить порядок окон")
+            break
+        require(current not in seen, "Порядок окон изменился")
+        seen.add(current)
+        if not user.IsWindowVisible(current) or user.IsIconic(current):
+            continue
+        if overlaps(frame_rect(current), box):
+            cloaked = w.DWORD()
+            status = dwm.DwmGetWindowAttribute(current, DWMWA_CLOAKED, c.byref(cloaked), c.sizeof(cloaked))
+            require(status == 0 and cloaked.value, "Окно перекрыто")
+    left, top, right, bottom = box
+    if has_custom_shape(hwnd):
+        points = ((x, y) for x in range(left + 2, right, 48) for y in range(top + 2, bottom, 48))
+    else:
+        points = (
+            (left + 2, top + 2), (right - 3, top + 2),
+            (left + 2, bottom - 3), (right - 3, bottom - 3),
+            ((left + right) // 2, (top + bottom) // 2),
+        )
+    for x, y in points:
+        require(user.GetAncestor(user.WindowFromPoint(w.POINT(x, y)), 2) == hwnd, "Окно перекрыто")
+
+
+def capture_rect(box, area):
+    if area is None:
+        return box
+    left, top, right, bottom = box
+    x, y, width, height = area
+    require(
+        0 <= x < x + width <= right - left and 0 <= y < y + height <= bottom - top,
+        "Область вне клиентской части окна",
+    )
+    return left + x, top + y, left + x + width, top + y + height
+
+
+def redact(image, box, regions):
+    left, top, right, bottom = box
+    for x, y, r, b in regions:
+        if not overlaps(box, (x - 4, y - 4, r + 4, b + 4)):
+            continue
+        image.paste((39, 49, 56), (
+            max(0, x - left - 4), max(0, y - top - 4),
+            min(right, r + 4) - left, min(bottom, b + 4) - top,
+        ))
+    return image
 
 
 def windows():
@@ -98,7 +164,7 @@ class DesktopTarget:
 
 
 class Window(DesktopTarget):
-    def __init__(self, hwnd, monitor=None):
+    def __init__(self, hwnd, monitor=None, *, mask_screenshots=False, mask_vision=False, allow_password=False):
         self.monitor = monitor
         item = (
             monitor.window_info(hwnd)
@@ -114,6 +180,16 @@ class Window(DesktopTarget):
         self.cache = automation.CreateCacheRequest()
         for prop in UI_FIELDS:
             self.cache.AddProperty(prop)
+        self.mask_screenshots = mask_screenshots
+        self.mask_vision = mask_vision
+        self.password_id = None
+        self.filled_field = None
+        if allow_password:
+            require(not monitor, "Для ввода пароля выберите одно окно")
+            self.password_id = tuple(self.password_field().GetRuntimeId())
+            require(self.password_id, "Нет идентификатора поля")
+        if not monitor:
+            self.info.update(mask_screenshots=mask_screenshots, mask_vision=mask_vision, allow_password=allow_password)
 
     def verify(self, active=True):
         guard()
@@ -128,6 +204,67 @@ class Window(DesktopTarget):
             self.monitor.check_window(self.hwnd)
         if active:
             require(foreground() == self.hwnd, "Верните выбранное окно на передний план")
+        if self.filled_field is not None:
+            try:
+                require(self.filled_field.CurrentIsPassword, "Снова скройте введённый пароль")
+            except COMError as error:
+                if error.hresult != UIA_E_ELEMENTNOTAVAILABLE:
+                    raise
+                self.filled_field = None
+
+    def protected_fields(self):
+        condition = automation.CreatePropertyCondition(uia.UIA_IsPasswordPropertyId, True)
+        items = self.root.FindAll(uia.TreeScope_Descendants, condition)
+        return [items.GetElement(i) for i in range(items.Length)]
+
+    def protected_regions(self, box):
+        regions = []
+        for field in self.protected_fields():
+            rect = bounds(field)
+            x, y, right, bottom = rect
+            require(right > x and bottom > y, "Не удалось определить границы защищённого поля")
+            if overlaps(rect, box):
+                regions.append(rect)
+            else:
+                require(field.CurrentIsOffscreen, "Защищённое поле вне границ окна")
+        return sorted(regions)
+
+    def password_field(self):
+        fields = [e for e in self.protected_fields() if not e.CurrentIsOffscreen]
+        require(len(fields) == 1, "Нужно одно видимое поле пароля")
+        field = fields[0]
+        left, top, right, bottom = self.client_box()
+        x, y, r, b = bounds(field)
+        require(
+            field.CurrentIsEnabled and field.CurrentIsPassword and field.CurrentProcessId == self.pid
+            and left <= x < r <= right and top <= y < b <= bottom,
+            "Недоступное поле пароля",
+        )
+        return field
+
+    def fill_password(self, value, valid):
+        with NativeInput():
+            self.verify()
+            require(self.password_id and not self.monitor and valid(), "Нет разрешения на ввод пароля")
+            field = self.password_field()
+            require(tuple(field.GetRuntimeId()) == self.password_id, "Поле пароля изменилось")
+            pattern = field.GetCurrentPattern(uia.UIA_ValuePatternId)
+            require(pattern, "Адресный ввод недоступен")
+            writer = pattern.QueryInterface(uia.IUIAutomationValuePattern)
+            require(not writer.CurrentIsReadOnly, "Поле только для чтения")
+            field.SetFocus()
+            self.verify()
+            current = self.password_field()
+            require(
+                tuple(current.GetRuntimeId()) == self.password_id and field.CurrentHasKeyboardFocus
+                and field.CurrentIsPassword, "Ввод пароля отменён",
+            )
+            self.verify()
+            require(valid(), "Доступ отозван")
+            self.password_id = None
+            self.info["allow_password"] = False
+            self.filled_field = field
+            writer.SetValue(value)
 
     def elements(self, selector, limit):
         self.verify()
@@ -240,6 +377,10 @@ class Window(DesktopTarget):
         x, y = (left + right) // 2, (top + bottom) // 2
         if step.action == "read":
             control.verify(x, y)
+            require(
+                not any(overlaps(control.rect, rect) for rect in self.protected_regions(self.client_box())),
+                "Элемент содержит защищённое поле",
+            )
             pattern = control.element.GetCurrentPattern(uia.UIA_TextPatternId)
             if pattern:
                 text = pattern.QueryInterface(uia.IUIAutomationTextPattern).DocumentRange.GetText(4001)
@@ -262,6 +403,7 @@ class Window(DesktopTarget):
             control.element.SetFocus()
             self.verify()
             native.fill_empty(control, step.value)
+            require(not control.element.CurrentIsPassword, "Поле с защищённым вводом")
             pattern = control.element.GetCurrentPattern(uia.UIA_ValuePatternId)
             field = pattern.QueryInterface(uia.IUIAutomationValuePattern)
             current = field.CurrentValue.rstrip("\r\n")
@@ -290,34 +432,32 @@ class Window(DesktopTarget):
         require(0 < rect.right * rect.bottom <= 16000000, "Недопустимый размер окна")
         return origin.x, origin.y, origin.x + rect.right, origin.y + rect.bottom
 
-    def capture(self):
+    def capture(self, *, screenshot=False, area=None):
         import mss
         from PIL import Image
 
         self.verify()
-        fields = self.root.FindAll(4, automation.CreatePropertyCondition(30019, True))
-        require(not fields.Length, "В окне присутствует защищённое поле")
         box = self.client_box()
-        left, top = box[:2]
+        rect = capture_rect(box, area)
 
         def check():
             self.verify()
             require(self.client_box() == box, "Изменились границы окна")
-            for x in range(left + 2, box[2], 48):
-                for y in range(top + 2, box[3], 48):
-                    require(
-                        user.GetAncestor(user.WindowFromPoint(w.POINT(x, y)), 2) == self.hwnd,
-                        "Окно перекрыто",
-                    )
+            check_uncovered(self.hwnd, rect)
 
+        regions = self.protected_regions(box)
+        mask = self.mask_screenshots if screenshot else self.mask_vision
+        require(not regions or mask, "Для этой функции снимки с защищённым полем запрещены")
         check()
         with mss.MSS() as s:
-            raw = s.grab(box)
+            raw = s.grab(rect)
         check()
-        return box, Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
+        require(regions == self.protected_regions(box), "Защищённое поле изменилось во время снимка")
+        image = Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
+        return box, redact(image, rect, regions)
 
     def screenshot(self):
-        _, image = self.capture()
+        _, image = self.capture(screenshot=True)
         output = BytesIO()
         image.save(output, "PNG")
         return output.getvalue()

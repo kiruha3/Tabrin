@@ -56,7 +56,19 @@ function summary(data) {
             const source = {dexter:'Dexter', sample:'Образец', uia:'Windows UI Automation'}[step.source];
             const action = step.verified ? 'Клик подтверждён' : 'Без нажатия';
             view.append(node('p', [source, action, step.client_point.join(', ') + ' px'].join(' · '), 'notice'));
+            if (step.frames) view.append(node('small', 'Проверено кадров: ' + step.frames + ' · до ' + step.fps_limit + ' кадр/с'));
+            if (step.stream) {
+                if (step.discarded_prediction) view.append(node('p', 'Цель изменилась. Dexter уточнил позицию до нажатия. Общее время поиска ' + step.stream_elapsed_ms + ' мс.'));
+                view.append(node('p', 'Поток Dexter · ' + step.stream_frames + ' кадров · ' + step.stream_fps + ' кадр/с · изменений ' + step.stream_changes));
+                view.append(node('small', 'Наблюдений SDK: ' + step.sdk_observations + ' · ответов модели: ' + step.model_read_ids.length + ' · кадр нажатия №' + step.press_frame_id));
+            }
             view.append(node('small', 'Захват ' + step.capture_ms + ' мс · Поиск ' + step.locate_ms + ' мс · Проверка ' + step.check_ms + ' мс'));
+            if (step.first_command_ms != null) {
+                view.append(node('p', 'Dexter · первая команда ' + step.first_command_ms + ' мс · виртуальное нажатие ' + step.virtual_press_ms + ' мс · решение ' + step.prediction_ms + ' мс'));
+            }
+            if (step.sent_ms != null) {
+                view.append(node('p', 'До отправки клика ' + step.sent_ms + ' мс · ожидание результата ' + step.confirm_ms + ' мс'));
+            }
         }
         for (const win of step.windows || []) {
             view.append(node('p', [win.hwnd, win.app, win.title, win.active ? 'В фокусе' : ''].filter(Boolean).join(' · ')));
@@ -223,7 +235,7 @@ class AgentView extends HTMLElement {
         if (image) {
             this.toggle.textContent = 'Размер 1:1';
             const img = node('img');
-            img.alt = local ? 'Разовый снимок всего монитора' : this.showDexter ? 'Входной кадр Dexter' : 'Снимок, отправленный агенту';
+            img.alt = local ? 'Локальный снимок всего монитора' : this.showDexter ? 'Входной кадр Dexter' : 'Снимок, отправленный агенту';
             this.imageURL = URL.createObjectURL(result);
             img.src = this.imageURL;
             this.content.append(img);
@@ -275,7 +287,11 @@ monitorTemplate.innerHTML = `
 :host([hidden]),[hidden]{display:none!important}
 *{box-sizing:border-box}
 .controls{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
-select,button{font:inherit;padding:7px 10px;color:#14614f;background:#fff;border:1px solid #c5d5cd;border-radius:8px;cursor:pointer;max-width:100%}
+select,button,input{font:inherit;padding:7px 10px;color:#14614f;background:#fff;border:1px solid #c5d5cd;border-radius:8px;cursor:pointer;max-width:100%}
+form{background:#f4f8f5;border:1px solid #dce7e1;border-radius:10px;padding:10px 12px;margin:12px 0}
+form label{display:flex;align-items:center;gap:6px}
+input{width:72px;cursor:text;color:#172e2b}
+output{color:#14614f;font-variant-numeric:tabular-nums}
 select{color:#172e2b}button{font-weight:600}button:hover{background:#edf5ee}
 button:disabled,select:disabled{opacity:.55;cursor:default}
 #capture{background:#14614f;color:white;border-color:#14614f}
@@ -293,6 +309,14 @@ p{margin:9px 0 12px;color:#526963;font-size:13px}
     <span id="status"></span>
 </div>
 <p id="info"></p>
+<form class="controls" id="series">
+    <strong>Локальное превью</strong>
+    <label>Лимит, кадр/с <input type="number" id="fps" min="1" max="60" value="5" required></label>
+    <label>Всего кадров <input type="number" id="frames" min="2" max="120" value="10" required></label>
+    <button id="startSeries" type="submit">Начать серию</button>
+    <button id="cancelSeries" type="button" hidden>Остановить серию</button>
+    <output id="progress"></output>
+</form>
 <p id="notice" role="status" hidden></p>
 <agent-view></agent-view>`;
 
@@ -306,6 +330,26 @@ class MonitorView extends HTMLElement {
         this.token = '';
         this.active = false;
         this.busy = false;
+        for (const id of ['fps', 'frames']) {
+            const input = this.get(id);
+            const key = 'tabrin.monitor.' + id;
+            try {
+                input.value = localStorage.getItem(key) ?? input.defaultValue;
+                if (!input.validity.valid) input.value = input.defaultValue;
+            } catch {}
+            input.onchange = () => {
+                if (!input.validity.valid) return;
+                this.get('progress').textContent = '';
+                try { localStorage.setItem(key, input.value); } catch {}
+            };
+        }
+        this.get('series').onsubmit = event => {
+            event.preventDefault();
+            this.run(() => this.previewSeries());
+        };
+        this.get('cancelSeries').onclick = () => this.series?.abort();
+        this.onHide = () => { if (document.hidden) this.series?.abort(); };
+        this.onEscape = event => { if (event.key === 'Escape') this.series?.abort(); };
         this.get('capture').onclick = () => this.run(() => this.capture());
         this.get('allow').onclick = () => this.run(async () => {
             const result = await this.request('connect', {monitor:this.select.value});
@@ -340,6 +384,17 @@ class MonitorView extends HTMLElement {
 
     get(id) { return this.shadowRoot.getElementById(id); }
 
+    connectedCallback() {
+        document.addEventListener('visibilitychange', this.onHide);
+        document.addEventListener('keydown', this.onEscape);
+    }
+
+    disconnectedCallback() {
+        document.removeEventListener('visibilitychange', this.onHide);
+        document.removeEventListener('keydown', this.onEscape);
+        this.setActive(false);
+    }
+
     message(text, error = false) {
         const field = this.get('notice');
         field.hidden = !text;
@@ -347,10 +402,11 @@ class MonitorView extends HTMLElement {
         field.classList.toggle('error', error);
     }
 
-    async request(path, data = {}) {
+    async request(path, data = {}, signal) {
+        const timeout = AbortSignal.timeout(8000);
         const response = await fetch('/api/desktop/' + path, {
             method:'POST', cache:'no-store', headers:{'Content-Type':'application/json','X-Tabrin-Panel':'desktop'},
-            body:JSON.stringify(data), signal:AbortSignal.timeout(8000)
+            body:JSON.stringify(data), signal:signal ? AbortSignal.any([signal, timeout]) : timeout
         });
         if (!response.ok) {
             const error = await response.json();
@@ -373,14 +429,51 @@ class MonitorView extends HTMLElement {
         this.select.disabled = this.busy || !!this.token;
         this.get('allow').disabled = this.get('capture').disabled = this.busy || !this.select.value;
         this.get('copy').disabled = this.busy;
+        this.get('startSeries').disabled = this.busy || !this.select.value;
+        this.get('fps').disabled = this.get('frames').disabled = this.busy;
     }
 
     resetFrame() {
+        this.get('progress').textContent = '';
         this.viewer.clear('Нажмите «Снять кадр», чтобы увидеть весь монитор вместе с панелью задач.');
         this.get('capture').textContent = 'Снять кадр';
     }
 
-    async capture() {
+    async previewSeries() {
+        if (this.token || !this.active || document.hidden) return;
+        const fps = this.get('fps').valueAsNumber;
+        const limit = this.get('frames').valueAsNumber;
+        const progress = this.get('progress');
+        this.series = new AbortController();
+        const {signal} = this.series;
+        this.get('startSeries').hidden = true;
+        this.get('cancelSeries').hidden = false;
+        const start = performance.now();
+        let count = 0;
+        progress.textContent = 'Съёмка…';
+        try {
+            while (count < limit && !signal.aborted) {
+                const tick = performance.now();
+                await this.capture(signal);
+                if (signal.aborted) break;
+                count++;
+                const rate = count > 1 ? ' · ' + ((count - 1) * 1000 / (tick - start)).toFixed(1) + ' кадр/с' : '';
+                progress.textContent = count + ' из ' + limit + rate;
+                const delay = Math.ceil(tick + 1000 / fps - performance.now());
+                if (count < limit && delay > 0) await new Promise(resolve => setTimeout(resolve, delay));
+            }
+        } catch (error) {
+            progress.textContent = '';
+            if (!signal.aborted) throw error;
+        } finally {
+            if (signal.aborted && this.active) progress.textContent = 'Остановлено · ' + count + ' из ' + limit;
+            this.series = null;
+            this.get('startSeries').hidden = false;
+            this.get('cancelSeries').hidden = true;
+        }
+    }
+
+    async capture(signal) {
         if (this.token) {
             const token = this.token;
             if (this.viewer.showDexter) this.viewer.dexter.click();
@@ -393,8 +486,9 @@ class MonitorView extends HTMLElement {
             return;
         }
         const start = performance.now();
-        const image = await this.request('monitor-preview', {monitor:this.select.value});
-        if (!this.active) return;
+        if (!signal) this.get('progress').textContent = '';
+        const image = await this.request('monitor-preview', {monitor:this.select.value}, signal);
+        if (!this.active || signal?.aborted) return;
         const headers = new Headers({
             'X-Reply-Time':String(Date.now()),'X-Reply-Status':'200',
             'X-Reply-Ms':(performance.now() - start).toFixed(1)
@@ -411,6 +505,7 @@ class MonitorView extends HTMLElement {
             this.resetFrame();
         }
         const connected = !!this.token;
+        this.get('series').hidden = !!current;
         this.get('allow').hidden = !!current;
         this.get('stop').hidden = !current;
         this.get('copy').hidden = !connected;
@@ -420,7 +515,7 @@ class MonitorView extends HTMLElement {
         this.get('info').textContent = connected
             ? 'Агент может видеть весь монитор и управлять приложениями. Esc останавливает доступ. Закрытие вкладки его не отзывает.'
             : current ? 'Уже есть подключение к Windows. Для смены доступа остановите его. Разовый кадр остаётся в этой вкладке.'
-            : 'Разовый кадр виден только здесь. С разрешением агент сможет снимать весь выбранный монитор, нажимать кнопки и вводить текст в разных приложениях.';
+            : 'Снимки и серия видны только здесь. Вкладка хранит последний кадр. С разрешением агент сможет видеть весь монитор и управлять приложениями.';
         this.viewer.shadowRoot.querySelector('footer').hidden = !connected;
         if (connected) {
             this.select.value = this.identity;
@@ -432,6 +527,7 @@ class MonitorView extends HTMLElement {
 
     setActive(active) {
         if (active === this.active) return;
+        this.series?.abort();
         this.active = active;
         clearInterval(this.timer);
         this.viewer.setSource(null);

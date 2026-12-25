@@ -1,0 +1,473 @@
+import json
+import unittest
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+
+import httpx
+from pydantic import ValidationError
+
+from . import sky_agent as agent, sky_controls as ui, skydrive as sky
+from .bench_skydrive import summarize
+
+
+class ModelTests(unittest.IsolatedAsyncioTestCase):
+    async def test_only_dream_has_credentials(self):
+        requests = []
+
+        def send(request):
+            requests.append(request)
+            return httpx.Response(200, json={"data": []})
+
+        with patch.dict("os.environ", {"DREAM_API_KEY": "test-key"}):
+            async with httpx.AsyncClient(transport=httpx.MockTransport(send)) as client:
+                for provider in ("dream", "ollama"):
+                    await sky.request(client, provider, "/models")
+        self.assertEqual(str(requests[0].url), sky.DREAM + "/models")
+        self.assertEqual(requests[0].headers["Authorization"], "Bearer test-key")
+        self.assertNotIn("Authorization", requests[1].headers)
+
+    async def test_no_redirect_or_error_body_disclosure(self):
+        def send(request):
+            return httpx.Response(307, text="hidden", headers={"Location": "https://example.org"})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(send), follow_redirects=True) as client:
+            with self.assertRaisesRegex(RuntimeError, "^Провайдер вернул HTTP 307$"):
+                await sky.request(client, "ollama", "/models")
+
+    def test_scope_and_plan(self):
+        for options in [dict(scene="window"), dict(hwnd=7), dict(provider="unknown"),
+                        dict(scene="window", hwnd=7, engine="bad"), dict(model="a\nb"), dict(key="raw")]:
+            with self.subTest(options=options), self.assertRaises(ValidationError):
+                sky.Task(goal="task", **options)
+        for obj in [dict(buttons=["X"]), dict(buttons=["A", "A"]), dict(buttons=["A"], code="pwd"),
+                    dict(buttons=["B"]), dict(buttons=[1])]:
+            with self.subTest(obj=obj), self.assertRaises(RuntimeError):
+                sky.decode(json.dumps(obj), ["A", "B"], ["B"], 1)
+
+    async def test_context_is_bounded_and_fresh(self):
+        response = dict(choices=[dict(message=dict(content='{"buttons":["5"]}'), finish_reason="stop")],
+                        usage={"total_tokens": 40})
+        with patch.object(sky, "request", new=AsyncMock(return_value=response)) as request:
+            for completed in (["1", "2", "3", "4"], []):
+                calls = []
+                result = await sky.decide(None, sky.Task(goal="task"), ["5"], completed, calls)
+                self.assertEqual(result, ["5"])
+                messages = request.call_args.args[3]["messages"]
+                self.assertEqual(len(messages), 2)
+                self.assertEqual(json.loads(messages[-1]["content"])["pressed"], completed[-3:])
+                self.assertEqual(calls[0]["tokens"], 40)
+
+    async def test_batch_and_single_observe_again(self):
+        for mode, count in (("batch", 1), ("single", 4)):
+            with self.subTest(mode=mode):
+                task = sky.Task(goal="buttons", mode=mode)
+                report = dict(steps=[], calls=[])
+                labels = list("1234")
+                observe = AsyncMock(side_effect=lambda: (labels.copy(), [0, 0, 100, 100]))
+
+                async def click(step):
+                    self.assertEqual(step.name, labels.pop(0))
+                    return dict(ok=True, steps=[dict(verified=True)])
+
+                with patch.object(sky, "decide", new=AsyncMock(side_effect=lambda *a: labels[:4 if mode == "batch" else 1])) as decide:
+                    await sky.drive(task, report, observe, click, lambda: True)
+                self.assertEqual(decide.await_count, count)
+                self.assertEqual(len(report["steps"]), 4)
+                self.assertEqual(observe.await_count, count+4)
+
+    async def test_stale_and_unconfirmed_stop_queue(self):
+        for stale in (True, False):
+            with self.subTest(stale=stale):
+                report = dict(steps=[], calls=[])
+                observe = AsyncMock(side_effect=[(["1", "2"], None), ([] if stale else ["1"], None)])
+                execute = AsyncMock(return_value=dict(ok=False, input_sent=True, error="unknown"))
+                with patch.object(sky, "decide", new=AsyncMock(return_value=["1", "2"])), self.assertRaises(RuntimeError):
+                    await sky.drive(sky.Task(goal="task"), report, observe, execute, lambda: True)
+                self.assertEqual(execute.await_count, 0 if stale else 1)
+                if not stale:
+                    self.assertTrue(report["input_sent"])
+
+    async def test_revoked_after_plan(self):
+        execute = AsyncMock()
+        access = iter([True, False])
+        with patch.object(sky, "decide", new=AsyncMock(return_value=["1"])), self.assertRaises(RuntimeError):
+            await sky.drive(sky.Task(goal="task"), dict(calls=[], steps=[]),
+                            AsyncMock(return_value=(["1"], None)), execute, lambda: next(access))
+        execute.assert_not_awaited()
+
+    def test_benchmark_counts_failures(self):
+        row = dict(model="gpt-a", scene="buttons", engine="uia", mode="batch", ok=True,
+                   steps=[{"verified": True, "ms": 10}], calls=[{}], field=dict(ok=True, misses=0),
+                   execution_ms=100, llm_ms=50, total_ms=110, tokens=25)
+        summary = summarize([row, dict(row, ok=False, execution_ms=999)])[0]
+        self.assertEqual((summary["runs"], summary["verified"], summary["medians"]["execution_ms"]), (2, 1, 100))
+
+
+class AutoTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        agent.pending.clear()
+        self.addCleanup(agent.pending.clear)
+        self.window = SimpleNamespace(hwnd=7, pid=42, root=None, info={"app": "sample.exe"})
+        self.task = sky.Task(scene="auto", goal="Открой настройки и выбери тему")
+        self.report = dict(steps=[], calls=[])
+        self.valid = lambda: True
+        self.title = self.enterContext(patch.object(agent, "title", return_value="private caption"))
+        self.enterContext(patch.object(agent.asyncio, "sleep", new=AsyncMock()))
+
+    @staticmethod
+    async def worker(func, *args):
+        return func(*args)
+
+    @staticmethod
+    def entry(label, role="button", state="", review=False):
+        return ui.Item(role, label, tuple(map(ord, label)), (10, 20, 40, 50), label, state, review)
+
+    def test_choice_is_bound_to_inventory_and_pin(self):
+        from .sky_windows import Route, choose
+
+        app = ("sample.exe", 7, 42)
+        choices = [app, ("sample.exe", 12, 24), ("chrome.exe", 2, 22)]
+        work = Route(action="work", app="sample.exe")
+        self.assertEqual(choose(work, choices, 7), app)
+        for route, pinned in [(work, None), (work, 2), (Route(action="browser"), 7),
+                              (Route(action="focus", app="fake.exe"), None), (Route(action="unknown"), None)]:
+            with self.subTest(route=route), self.assertRaises(RuntimeError):
+                choose(route, choices, pinned)
+
+    def test_contact_and_content_stay_local(self):
+        from .sky_telegram import personal_name, latin, normalized
+
+        self.assertEqual(normalized("\u200eAnna M"), "anna m")
+        self.assertEqual(personal_name("Группа, Анна, текст"), "")
+        self.assertEqual(personal_name("Канал, Анна"), "")
+        self.assertEqual(personal_name("Анна, скрытое сообщение"), "анна")
+        self.assertEqual(latin("Светлана"), "svetlana")
+        row = ui.Item("option", "private", (1,), (1, 2, 3, 4), "Совпадение", "", False)
+        self.assertEqual(row.summary(5), [5, "option", "Совпадение", ""])
+
+    async def test_unavailable_desktop_skips_planning(self):
+        with (
+            patch("desktop.sky_windows.cursor", side_effect=RuntimeError("cursor")),
+            patch("desktop.sky_windows.windows") as windows,
+            patch.object(sky, "complete", new=AsyncMock()) as plan,
+        ):
+            for engine in ("direct", "dexter", "uia"):
+                task = sky.Task(scene="auto", engine=engine, goal="Открой настройки")
+                with self.assertRaisesRegex(RuntimeError, "Нет доступа к рабочему столу"):
+                    await sky.route_window(task, self.report, self.worker, None, self.valid)
+            windows.assert_not_called()
+            plan.assert_not_awaited()
+
+    def test_inventory_removes_captions(self):
+        from .sky_windows import inventory
+
+        values = [dict(app="Telegram.exe", title="private title", hwnd=42),
+                  dict(app="Telegram.exe", title="notification", hwnd=52),
+                  dict(app="unknown.exe", title="private title", hwnd=43)]
+        with (patch("desktop.sky_windows.cursor"), patch("desktop.sky_windows.windows", return_value=values),
+              patch("desktop.sky_windows.automation") as automation, patch("desktop.sky_windows.pid", return_value=9)):
+            automation.ElementFromHandle.side_effect = [SimpleNamespace(CurrentClassName="class MainWindow"),
+                                                       SimpleNamespace(CurrentClassName="Notification")]
+            self.assertEqual(inventory("Переписка", None), [("telegram.exe", 42, 9), ("unknown.exe", 43, 9)])
+
+    def test_plan_rejects_bad_actions_before_execution(self):
+        entries = [self.entry("Имя", "textbox", "occupied"), self.entry("Выбор")]
+        click = dict(action="click", id=1)
+        for steps in [[dict(action="fill", id=1, text="abc")], [dict(action="click", id=3)],
+                      [click, click], [click, dict(action="done")], [dict(action="scroll", pixels=601)],
+                      [dict(action="run", text="abc")], [dict(action="fill", id=2, text="abc")],
+                      [dict(action="click", id=1, verify=False)]]:
+            with self.subTest(steps=steps), self.assertRaises(RuntimeError):
+                agent.parse(json.dumps(dict(steps=steps)), entries, 8)
+
+    async def test_auto_and_pinned_replan_on_new_screen(self):
+        from . import sky_windows
+
+        for pinned in (False, True):
+            task = sky.Task(scene="window" if pinned else "auto", hwnd=7 if pinned else None, goal=self.task.goal)
+            report = dict(steps=[], calls=[])
+            first = [self.entry("Настройки"), self.entry("Выход")]
+            second = [self.entry("Тема")]
+            last = [self.entry("Готово")]
+            responses = [] if pinned else ['{"action":"work","app":"sample.exe"}']
+            responses += ['{"steps":[{"action":"click","id":1},{"action":"click","id":2}]}',
+                          '{"steps":[{"action":"click","id":1}]}', '{"steps":[{"action":"done"}]}']
+            with (
+                patch.object(sky_windows, "inventory", return_value=[("sample.exe", 7, 42)]),
+                patch.object(sky_windows, "activate", return_value=self.window),
+                patch.object(ui, "observe", side_effect=[first, second, second, last, last]),
+                patch.object(ui, "execute", return_value={}) as execute,
+                patch.object(sky, "complete", new=AsyncMock(side_effect=responses)) as call,
+            ):
+                await sky.route_window(task, report, self.worker, None, self.valid)
+            self.assertEqual([x.args[4].label for x in execute.call_args_list], ["Настройки", "Тема"])
+            self.assertEqual(call.await_count, 3 if pinned else 4)
+            self.assertNotIn("private caption", str([x.args[3] for x in call.call_args_list]))
+            if not pinned:
+                self.assertEqual(call.call_args_list[0].args[3], dict(goal=task.goal, apps=["sample.exe"]))
+
+    def test_dexter_projection_and_fallback(self):
+        from unittest.mock import Mock
+
+        self.window.capture = Mock(return_value=((100, 100, 800, 900), object()))
+        vision = Mock()
+        vision.dexter.timing = {"prediction_ms": 410}
+        action = agent.Action(action="click", id=1, target="the next button")
+        entry = self.entry("Далее")
+        with patch.object(ui, "cursor"), patch("desktop.vision.verify_scene") as check:
+            vision.predict.return_value = (15, 25)
+            point, metrics = ui.aim(self.window, self.valid, vision, action,
+                                    ui.Item("button", "Далее", (1,), (110, 120, 140, 150), "Далее", "", False))
+            self.assertEqual(point, (115, 125))
+            self.assertEqual(metrics["source"], "dexter")
+            check.assert_called_once()
+            vision.predict.return_value = (420, 400)
+            point, metrics = ui.aim(self.window, self.valid, vision, action, entry)
+            self.assertEqual(point, ui.middle(entry.rect))
+            self.assertEqual(metrics["source"], "uia_fallback")
+
+    async def test_prevent_repeated_click_after_round_trip(self):
+        a, b = [self.entry("Первый")], [self.entry("Второй")]
+        complete = AsyncMock(return_value='{"steps":[{"action":"click","id":1}]}')
+        with (patch.object(ui, "observe", side_effect=[a, b, a]),
+              patch.object(ui, "execute", return_value={}) as execute, self.assertRaisesRegex(RuntimeError, "Повтор")):
+            await agent.work(self.task, self.window, self.report, self.worker, self.valid, complete)
+        self.assertEqual(execute.call_count, 2)
+
+    def test_stale_control_rejected(self):
+        with patch.object(ui, "controls", return_value=[]), self.assertRaisesRegex(RuntimeError, "изменился"):
+            ui.execute(self.window, self.valid, ui.Accessible(), agent.Action(action="click", id=1), self.entry("A"))
+
+    async def test_single_use_review_bound_to_caption(self):
+        entry = self.entry("Сохранить", review=True)
+        complete = AsyncMock(return_value='{"steps":[{"action":"click","id":1}]}')
+        with patch.object(ui, "observe", return_value=[entry]), patch.object(ui, "execute") as execute:
+            args = (self.task, self.window, self.report, self.worker, self.valid, complete)
+            await agent.work(*args)
+            token = self.report["review"]["token"]
+            review = agent.take(token)
+            self.assertEqual(review.window, ("sample.exe", 7, 42))
+            with self.assertRaises(RuntimeError):
+                agent.take(token)
+            self.title.return_value = "changed"
+            with self.assertRaisesRegex(RuntimeError, "Заголовок"):
+                await agent.work(*args, resume=review)
+            execute.assert_not_called()
+
+    async def test_reply_continues_same_task_and_window_without_routing(self):
+        from . import sky_windows
+
+        complete = AsyncMock(side_effect=['{"steps":[{"action":"ask","text":"Какую тему?"}]}',
+                                          '{"steps":[{"action":"click","id":1,"finish_if":"gone"}]}'])
+        start, end = [self.entry("Тёмная")], [self.entry("Готово")]
+        with (patch.object(ui, "observe", side_effect=[start, start, end]),
+              patch.object(ui, "execute", return_value={}) as execute,
+              patch.object(sky_windows, "inventory") as inventory,
+              patch.object(sky_windows, "activate", return_value=self.window),
+              patch.object(sky, "complete", complete)):
+            with self.assertRaisesRegex(RuntimeError, "Какую тему"):
+                await agent.work(self.task, self.window, self.report, self.worker, self.valid, complete)
+            token = self.report["reply_to"]
+            resume = agent.take(token, "тёмную")
+            await sky.route_window(self.task, dict(calls=[], steps=[]), self.worker, None, self.valid, resume)
+            inventory.assert_not_called()
+            self.assertEqual(complete.call_args.args[3]["goal"], self.task.goal)
+            self.assertEqual(complete.call_args.args[3]["answers"][0]["answer"], "тёмную")
+            execute.assert_called_once()
+            with self.assertRaises(RuntimeError):
+                agent.take(token, "светлую")
+
+    async def test_verified_fill_and_click_reuse_plan(self):
+        from dataclasses import replace
+
+        field = self.entry("Название", "textbox", "empty")
+        button = self.entry("Далее")
+        complete = AsyncMock(return_value='{"steps":[{"action":"fill","id":1,"text":"A"},'
+                                          '{"action":"click","id":2,"finish_if":"gone"}]}')
+        observations = [[field, button], [replace(field, state="occupied"), button], [self.entry("Назад")]]
+        with patch.object(ui, "observe", side_effect=observations), patch.object(ui, "execute", return_value={}) as execute:
+            await agent.work(self.task, self.window, self.report, self.worker, self.valid, complete)
+        self.assertEqual(execute.call_count, 2)
+        complete.assert_awaited_once()
+        self.assertTrue(all(step["verified"] for step in self.report["steps"]))
+
+    async def test_no_success_without_action(self):
+        with patch.object(ui, "observe", return_value=[]), self.assertRaisesRegex(RuntimeError, "Нет подтверждённых"):
+            await agent.work(self.task, self.window, self.report, self.worker, self.valid,
+                             AsyncMock(return_value='{"steps":[{"action":"done"}]}'))
+
+    def test_no_unrelated_composer_or_existing_draft(self):
+        from . import sky_telegram as tg
+
+        source = tg.Telegram()
+        field = SimpleNamespace(CurrentName="Сообщение", CurrentIsPassword=False, CurrentProcessId=42)
+        with (patch.object(tg, "search_field", return_value=(None, None, SimpleNamespace(CurrentValue=""))),
+              patch.object(tg, "item", side_effect=lambda *a, **k: a[2]),
+              patch.object(tg, "visible_class", return_value=[field]),
+              patch.object(tg, "value_of", return_value=SimpleNamespace(CurrentValue="private draft")),
+              patch.object(tg, "chat_title", return_value="Анна")):
+            for contact in ("", "иван", "анна"):
+                source.contact = contact
+                self.assertEqual([label for _, label in source.items(self.window)], ["Поиск"])
+
+    async def test_direct_does_not_read_controls_or_replan_after_each_click(self):
+        from . import sky_pointer, sky_windows
+
+        for pinned in (False, True):
+            task = sky.Task(scene="window" if pinned else "auto", hwnd=7 if pinned else None,
+                            engine="direct", goal="Нажми синюю звезду, затем зелёный круг")
+            report = dict(steps=[], calls=[])
+            targets = ["blue star", "green circle"]
+            response = json.dumps(dict(action="point", app="sample.exe", targets=targets))
+            with (
+                patch.object(sky_windows, "inventory", return_value=[("sample.exe", 7, 42)]),
+                patch.object(sky_windows, "activate", return_value=self.window),
+                patch.object(sky, "complete", new=AsyncMock(return_value=response)) as plan,
+                patch.object(ui, "observe", side_effect=AssertionError("UIA list")),
+                patch.object(sky_pointer, "point", return_value=dict(verified=False)) as point,
+            ):
+                await sky.route_window(task, report, self.worker, None, self.valid)
+            plan.assert_awaited_once()
+            self.assertEqual(plan.call_args.args[3], dict(goal=task.goal, apps=["sample.exe"]))
+            self.assertEqual([call.args[2] for call in point.call_args_list], targets)
+            self.assertFalse(report["verified"])
+            self.assertTrue(self.window.mask_vision)
+
+    async def test_one_plan_two_matches_and_no_input_before_preview(self):
+        from dataclasses import replace
+        from . import sky_windows, sky_telegram
+
+        self.window.info["app"] = "telegram.exe"
+        task = sky.Task(scene="auto", engine="direct", goal="Напиши Саше привет")
+        self.title.return_value = "Александр Петров @ account (3)"
+        source = sky_telegram.Telegram()
+        field = replace(self.entry("Поиск", "textbox", "search"), fingerprint=ui.fingerprint("Саша"))
+        row = self.entry("Александр Иванов", "option")
+        editor = self.entry("Сообщение", "textbox", "draft", True)
+        plan = dict(action="point", app="telegram.exe", targets=[
+            dict(action="select", target="search", text="Саша", variants=["Александр"]),
+            dict(action="fill", target="message", text="привет"),
+            dict(action="submit", target="send")])
+        def observe(window, valid, adapter):
+            return [field, row] + ([editor] if adapter.use_current else [])
+
+        with (
+            patch.object(sky_windows, "inventory", return_value=[("telegram.exe", 7, 42)]),
+            patch.object(sky_windows, "activate", return_value=self.window),
+            patch.object(sky_telegram, "chat_title", return_value="Александр Петров"),
+            patch("desktop.sky_direct.title", self.title),
+            patch.object(ui, "adapter", return_value=source),
+            patch.object(ui, "observe", side_effect=observe),
+            patch.object(ui, "execute") as execute,
+            patch("desktop.sky_direct.elapsed", return_value=350),
+            patch.object(sky, "complete", new=AsyncMock(return_value=json.dumps(plan))) as call,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "Выберите"):
+                await sky.route_window(task, self.report, self.worker, None, self.valid)
+            self.assertEqual(len(self.report["choices"]), 2)
+            self.assertTrue(self.report["choices"][1]["current"])
+            self.title.return_value = "Александр Петров @ account (4)"
+            follow = agent.take(self.report["reply_to"], "#2")
+            second = dict(steps=[], calls=[])
+            await sky.route_window(task, second, self.worker, None, self.valid, follow)
+            self.assertEqual(second["review"]["text"], "привет")
+            self.assertEqual(second["review"]["target"], "Александр Петров")
+            self.assertTrue(second["review"]["replace"])
+            call.assert_awaited_once()
+            self.assertNotIn("Петров", str(call.call_args.args[3]))
+            execute.assert_not_called()
+            self.title.return_value = "Александр Иванов @ account (4)"
+            with self.assertRaisesRegex(RuntimeError, "Окно изменилось"):
+                await sky.route_window(task, second, self.worker, None, self.valid,
+                                       agent.take(second["review"]["token"]))
+            execute.assert_not_called()
+
+    async def test_wait_is_local_when_screen_is_unchanged(self):
+        same = [self.entry("Поле")]
+        complete = AsyncMock(return_value='{"steps":[{"action":"wait"}]}')
+        with patch.object(ui, "observe", return_value=same), self.assertRaisesRegex(RuntimeError, "не изменился"):
+            await agent.work(self.task, self.window, self.report, self.worker, self.valid, complete)
+        self.assertTrue(self.report["clarify"])
+        complete.assert_awaited_once()
+
+    def test_variant_matching_does_not_confuse_contact_names(self):
+        from .sky_telegram import matches_name
+
+        self.assertTrue(matches_name("Alexey Miller", "Алекс"))
+        self.assertFalse(matches_name("Alexey Miller", "Алекс Петров"))
+        self.assertFalse(matches_name("Алексей Петров", ""))
+
+    def test_direct_plan_requires_descriptions(self):
+        from .sky_pointer import decode
+
+        for obj in [dict(action="point"), dict(action="point", targets=[" "]),
+                    dict(action="work", targets=["next"]), dict(action="point", targets=[dict(x=1,y=2)]),
+                    dict(action="point", targets=["item"], id=1)]:
+            with self.subTest(obj=obj), self.assertRaises(RuntimeError):
+                decode(json.dumps(obj))
+
+    def test_direct_hit_is_relative_and_rechecked_without_controls(self):
+        from unittest.mock import Mock
+        from PIL import Image
+        from . import sky_pointer as pointer
+
+        window = Mock(hwnd=7)
+        frame = Image.new("RGB",(200,140))
+        box = (-600, 20, -400, 160)
+        window.capture.return_value = (box, frame)
+        window.client_box.return_value = box
+        window.protected_regions.return_value = []
+        vision = Mock()
+        vision.predict.return_value = (12, 21)
+        vision.dexter.timing = {"prediction_ms": 5}
+        with (patch.object(pointer, "cursor", return_value=(8, 8)) as mouse,
+              patch.object(pointer, "title", return_value="Demo"),
+              patch("desktop.vision.cursor", return_value=(8, 8)),
+              patch.object(pointer, "NativeInput") as native):
+            pointer.point(window, vision, "green star", self.valid)
+            control, x, y = native.return_value.__enter__.return_value.click.call_args.args
+            self.assertEqual((x, y), (-588, 41))
+            control.verify(x, y)
+            window.elements.assert_not_called()
+            window.protected_regions.return_value = [(-590, 40, -580, 45)]
+            with self.assertRaises(RuntimeError):
+                control.verify(x, y)
+            window.protected_regions.return_value = []
+            mouse.return_value = (7, 9)
+            with self.assertRaises(RuntimeError):
+                control.verify(x, y)
+
+    async def test_cancelled_worker_stays_cancelled_across_runs(self):
+        from . import win_ui
+
+        validations = []
+
+        async def run_session(task, report, worker, chromium, origin, valid, resume):
+            if validations:
+                self.assertFalse(validations[0]())
+            validations.append(valid)
+            if len(validations) == 1:
+                win_ui.stopped.set()
+
+        with patch.object(sky, "session", run_session), patch.object(win_ui, "user") as user:
+            user.GetAsyncKeyState.return_value = 0
+            for expected in [False, True]:
+                result = await sky.run(self.task, self.worker, None, "", AsyncMock(return_value=False))
+                self.assertEqual(result["ok"], expected)
+
+    def test_canvas_browser_is_opt_in_for_bench_only(self):
+        self.assertEqual(sky.Task(goal="task", scene="canvas").engine, "direct")
+        for scene in ("auto", "buttons", "stream", "browser"):
+            with self.assertRaises(ValidationError):
+                sky.Task(goal="task", scene=scene, surface="browser")
+
+    def test_changed_window_cannot_receive_input(self):
+        from . import sky_windows
+
+        with (
+            patch.object(sky_windows, "guard"), patch.object(sky_windows, "cursor"),
+            patch.object(sky_windows, "Window") as window, self.assertRaisesRegex(RuntimeError, "изменилось"),
+        ):
+            window.return_value.pid = 93
+            sky_windows.activate(("telegram.exe", 77, 12), lambda: True)
+        window.return_value.root.SetFocus.assert_not_called()

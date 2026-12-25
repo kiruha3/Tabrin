@@ -1,12 +1,14 @@
 from io import BytesIO
 from os import environ
 from threading import Event
-from time import monotonic
+from time import perf_counter
 
 from PIL import Image, ImageOps
 from vla_client.screen import ScreenPoint
-from vla_client.session import EndRule, FixedEndpoint, Phase, PointerHow, ThinSession
+from vla_client.session import EndRule, FixedEndpoint, Phase, PointerHow
 from vla_protocol import Platform, Rect
+
+from .dexter_stream import LiveFrames, StreamSession
 
 
 DISPLAY = Rect(0, 0, 1366, 768)
@@ -41,6 +43,9 @@ class VirtualPointer:
         self.cursor = ScreenPoint(DISPLAY.w // 2, DISPLAY.h // 2)
         self.press = None
         self.released = False
+        self.first_command = None
+        self.first_move = None
+        self.first_press = None
 
     def display_rects(self):
         return (DISPLAY,)
@@ -52,11 +57,16 @@ class VirtualPointer:
         return self.cursor
 
     def apply(self, command):
+        if self.first_command is None:
+            self.first_command = perf_counter()
         if command.right_down or command.scroll_ticks:
             raise RuntimeError("Dexter предложил запрещённую кнопку или прокрутку")
+        if self.first_move is None and self.cursor != command.position:
+            self.first_move = perf_counter()
         if command.left_down:
             if self.released or self.press and self.press != command.position:
                 raise RuntimeError("Разрешён только одиночный клик без перетаскивания")
+            self.first_press = self.first_press or perf_counter()
             self.press = command.position
         elif self.press:
             self.released = True
@@ -105,7 +115,7 @@ class Dexter:
         if self.session and self.session.state().phase == Phase.FAILED:
             self.close()
         if not self.session:
-            self.session = ThinSession(
+            self.session = StreamSession(
                 FixedEndpoint(ENDPOINT, environ.get("DEXTER_SERVER_KEY")),
                 self.pointer, self.frame, Platform.WINDOWS, "0.1.2",
             )
@@ -113,31 +123,66 @@ class Dexter:
         while self.session.state().phase != Phase.READY:
             if self.session.state().phase in (Phase.FAILED, Phase.CLOSED):
                 raise RuntimeError("Сервер Dexter недоступен")
-            if monotonic() >= deadline or stop.wait(0.02):
+            if perf_counter() >= deadline or stop.wait(0.02):
                 raise RuntimeError("Остановлено или истекло время подключения к Dexter")
 
-    def locate(self, image, target, stop: Event, timeout, preview):
-        deadline = monotonic() + timeout
+    def locate(self, image, target, stop: Event, timeout, preview, *, capture=None, fps=10, valid=None):
+        started = perf_counter()
+        deadline = started + timeout
         projection = Projection(image)
+        encoded = perf_counter()
+        stream = None
         try:
             self.ready(stop, deadline)
-            if stop.is_set() or monotonic() >= deadline:
+            if stop.is_set() or perf_counter() >= deadline:
                 raise RuntimeError("Поиск остановлен до отправки кадра")
             self.pointer.reset()
-            self.frame.jpeg = projection.jpeg
-            preview(projection.jpeg)
-            end = self.session.play_pointer(
-                "Click " + target, DISPLAY, deadline - monotonic(), stop, EndRule.STATUS
-            )
-            if end.how != PointerHow.COMPLETE or stop.is_set() or monotonic() > deadline:
+
+            def action(cancel):
+                return self.session.play_pointer(
+                    "Click " + target, DISPLAY, deadline - perf_counter(), cancel, EndRule.STATUS
+                )
+
+            def next_frame():
+                fresh = capture()
+                if fresh.size != image.size:
+                    raise RuntimeError("Размер кадра Dexter изменился")
+                return fresh, Projection(fresh).jpeg
+
+            sent = perf_counter()
+            if capture is None:
+                self.frame.jpeg = projection.jpeg
+                preview(projection.jpeg)
+                end = action(stop)
+            else:
+                stream = LiveFrames(DISPLAY, fps, preview, lambda: not stop.is_set() and perf_counter() < deadline and valid())
+                stream.publish(image, projection.jpeg)
+                end = stream.play(self.session, action, next_frame, stop, deadline)
+            if end.how != PointerHow.COMPLETE or stop.is_set() or perf_counter() > deadline:
                 raise RuntimeError(f"Dexter не подтвердил действие ({end.how.value})")
             if not self.pointer.press or not self.pointer.released:
                 raise RuntimeError("Dexter не предложил завершённый клик")
-            return projection.original(self.pointer.press)
+            self.timing = {
+                "jpeg_ms": round((encoded - started) * 1000, 1),
+                "ready_ms": round((sent - encoded) * 1000, 1),
+                "first_command_ms": round((self.pointer.first_command - sent) * 1000, 1),
+                "first_move_ms": round((self.pointer.first_move - sent) * 1000, 1) if self.pointer.first_move else None,
+                "virtual_press_ms": round((self.pointer.first_press - sent) * 1000, 1),
+                "prediction_ms": round((perf_counter() - sent) * 1000, 1),
+            }
+            point = projection.original(self.pointer.press)
+            if stream:
+                self.timing.update(stream.metrics())
+                if stream.reference is None:
+                    raise RuntimeError("Нет исходного кадра для проверки решения Dexter")
+                return point, stream.reference
+            return point
         except Exception as error:
             self.close()
             if isinstance(error, RuntimeError):
                 raise
             raise RuntimeError("Ошибка связи с локальной моделью Dexter") from error
         finally:
+            if stream:
+                stream.clear()
             self.frame.stop()
