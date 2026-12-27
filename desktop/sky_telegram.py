@@ -90,6 +90,12 @@ class Telegram(Accessible):
     def review_target(self, window, caption):
         return re.split(r" @ | – | — ", caption, maxsplit=1)[0].strip()
 
+    def verify_choice(self, window, item, options):
+        name = normalized(item.label)
+        require(name != normalized(chat_title(window)) and
+                sum(normalized(entry.label) == name for entry in options) == 1,
+                "Нельзя различить одноимённые чаты по заголовку. Откройте нужный чат вручную")
+
     def items(self, window):
         panel, field, value = search_field(window)
         yield field, item(field, "textbox", "Поиск", replaceable="search")

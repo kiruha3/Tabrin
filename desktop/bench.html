@@ -43,8 +43,16 @@ dt,footer{font-size:14px;color:var(--muted)}
 dd{margin:4px 0 0;font-weight:650;font-size:clamp(19px,2vw,29px);font-variant-numeric:tabular-nums;letter-spacing:-.03em}
 footer{display:flex;gap:14px;flex-wrap:wrap;justify-content:space-between}
 #log{color:var(--green);font-weight:600}
+#field[data-mode=moving]{cursor:crosshair}
+.round-tools,#count-picker{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+#count-picker[hidden]{display:none}
+#count-picker{font-size:14px;color:var(--muted);gap:8px}
+#count{font:inherit;font-weight:650;color:var(--green);background:#fff;border:1px solid var(--line);border-radius:9px;padding:7px 10px;cursor:pointer}
+@media(max-width:1050px){
+header{flex-wrap:wrap}nav{width:100%;justify-content:space-evenly;order:3;flex-wrap:wrap;gap:4px}
+nav button{padding:8px 6px}}
 @media(max-width:780px){
-header{flex-wrap:wrap}nav{width:100%;justify-content:space-evenly;order:3}nav button{padding:8px 6px}
+nav{display:grid;grid-template-columns:repeat(3,1fr)}
 #metrics{grid-template-columns:1fr 1fr;gap:12px 0}#metrics div:nth-child(3){border:0}
 #field{height:clamp(310px,46vh,520px)}.goal{width:21vw;height:18vw;max-height:98px}
 p{font-size:14px}footer{font-size:12px}}
@@ -53,11 +61,11 @@ p{font-size:14px}footer{font-size:12px}}
 <header>
 <div class="brand"><svg viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="9" fill="#10594d"/><path d="M8 8l17 7-7 3-3 7z" fill="#beffe0"/></svg>Проверка мыши</div>
 <nav aria-label="Задание">
-<button data-test="buttons">Кнопки</button><button data-test="canvas">Canvas</button><button data-test="slider">Ползунок</button><button data-test="path">Дорожка</button><button data-test="stream">Поток</button>
+<button data-test="moving">В движении</button><button data-test="buttons">Статичные</button><button data-test="canvas">Canvas</button><button data-test="slider">Ползунок</button><button data-test="path">Дорожка</button><button data-test="stream">Поток</button>
 </nav>
 <button id="reset"><svg aria-hidden="true" width="17" height="17" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 3v6h6M3 9a7 7 0 1 1 1 5"/></svg>Заново</button>
 </header>
-<div class="row"><div><h1></h1><p id="guide"></p></div><div class="status" role="status"><span id="state"></span></div></div>
+<div class="row"><div><h1></h1><p id="guide"></p></div><div class="round-tools"><label id="count-picker" hidden>Кнопок <select id="count"><option>4</option><option>6</option><option selected>8</option><option>12</option></select></label><div class="status" role="status"><span id="state"></span></div></div></div>
 <div id="field" data-mode="buttons" role="group" aria-label="Поле задания"></div>
 <dl id="metrics"></dl>
 <footer><span id="log"></span><span>Отсчёт с появления поля · R — начать заново</span></footer>

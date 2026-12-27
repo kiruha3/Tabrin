@@ -1,6 +1,8 @@
 import argparse
 import asyncio
 import secrets
+from contextlib import asynccontextmanager
+from contextvars import copy_context
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -13,11 +15,25 @@ from pydantic import BaseModel, ConfigDict, Field
 import app as tabrin
 from .feed import CaptureReplies, FeedQuery, LatestReply, browser_reply
 from .quick import Plan, run_browser
-from . import skydrive
-from .sky_agent import Answer, Approval, take
+from . import skydrive, sky_provider
+from .sky_agent import Answer, Approval, pending, take
 
 
 app = tabrin.app
+original_lifespan = app.router.lifespan_context
+
+
+@asynccontextmanager
+async def desktop_lifespan(application):
+    async with original_lifespan(application) as state:
+        await sky_provider.startup()
+        try:
+            yield state
+        finally:
+            await sky_provider.shutdown()
+
+
+app.router.lifespan_context = desktop_lifespan
 app.state.desktop_enabled = True
 app.add_middleware(CaptureReplies)
 pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="tabrin-window")
@@ -54,7 +70,7 @@ async def monitor(connection):
 
 
 async def worker(func, *args):
-    return await asyncio.get_running_loop().run_in_executor(pool, func, *args)
+    return await asyncio.get_running_loop().run_in_executor(pool, copy_context().run, func, *args)
 
 
 def protect(request):
@@ -166,9 +182,22 @@ async def sky_run(request: Request, task: skydrive.Task | Approval | Answer):
             locks.difference_update(("desktop", "skydrive"))
 
 
+class Discard(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    token: str = Field(pattern=r"^[a-zA-Z0-9_-]{43}$")
+
+
+@app.post("/api/skydrive/discard")
+async def sky_discard(request: Request, task: Discard):
+    protect(request)
+    pending.pop(task.token, None)
+    return {"ok": True}
+
+
 @app.post("/api/skydrive/stop")
 async def sky_stop(request: Request):
     protect(request)
+    pending.clear()
     if "skydrive" in locks:
         from .win_ui import stopped
 

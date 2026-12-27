@@ -91,11 +91,16 @@ def wait_effect(window, selector, valid, timeout_ms):
 class Vision:
     def __init__(self):
         self.samples = {}
+        self.stream_fps = 0
+        self.gestures = None
         self.preview = LatestReply()
         self.dexter = None
 
     def close(self):
         self.samples.clear()
+        if self.gestures:
+            self.gestures.close()
+            self.gestures = None
         self.preview = LatestReply()
         if self.dexter:
             self.dexter.close()
@@ -116,12 +121,17 @@ class Vision:
 
         start = perf_counter()
         timeout = step.timeout_ms / 1000 if "timeout_ms" in step.model_fields_set else 6
-        if step.stream:
-            require(capture is not None, "Нужен источник кадров Dexter")
-            return predict_stream(
-                self.dexter, image, step.target.strip(), stopped, timeout, preview, capture=capture, fps=step.fps, valid=valid
-            )
-        return self.dexter.locate(image, step.target.strip(), stopped, timeout, preview)
+        from .sky_metrics import mark
+        mark("prediction")
+        try:
+            if step.stream:
+                require(capture is not None, "Нужен источник кадров Dexter")
+                return predict_stream(
+                    self.dexter, image, step.target.strip(), stopped, timeout, preview, capture=capture, fps=step.fps, valid=valid
+                )
+            return self.dexter.locate(image, step.target.strip(), stopped, timeout, preview)
+        finally:
+            mark("prediction_end")
 
     def resolve(self, window, box, image, area, step, valid, timing, captured_at, mouse):
         left, top = area[:2]

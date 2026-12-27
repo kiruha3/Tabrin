@@ -5,6 +5,7 @@ import re
 from comtypes import COMError
 
 from .quick import Step
+from .sky_metrics import check_cursor, mark
 from .win_ui import Control, Input, InputSent, Keyboard, NativeInput, automation, bounds, cursor, guard, require, title, uia, wait_for
 
 
@@ -84,6 +85,9 @@ class Accessible:
 
     def current_name(self, window):
         return ""
+
+    def verify_choice(self, window, item, options):
+        pass
 
     def context_key(self, caption):
         return caption
@@ -186,13 +190,23 @@ def aim(window, valid, vision, action, selected, direct=False):
     from .vision import verify_scene
 
     mouse = cursor()
+    check_cursor(mouse)
     box, image = window.capture()
+    mark("frame")
     target = action.target or f'the {selected.role} "{selected.label}"'
     if selected.public != selected.label:
         target = f'the search result "{selected.label}"'
-    point = vision.predict(image, Step(action="locate", target=target[:200], timeout_ms=8000), valid)
-    x, y = box[0] + point[0], box[1] + point[1]
     left, top, right, bottom = selected.rect
+    offset_x = offset_y = 0
+    frame = image
+    if direct and not selected.review and selected.role in ("textbox", "option"):
+        offset_x = max(0, left - box[0] - 90)
+        offset_y = max(0, top - box[1] - 80)
+        frame = image.crop((offset_x, offset_y, min(image.width, right - box[0] + 90),
+                            min(image.height, bottom - box[1] + 190)))
+    px, py = vision.predict(frame, Step(action="locate", target=target[:200], timeout_ms=8000), valid)
+    point = px + offset_x, py + offset_y
+    x, y = box[0] + point[0], box[1] + point[1]
     metrics = dict(source="dexter", prediction_ms=vision.dexter.timing["prediction_ms"])
     if not (left <= x < right and top <= y < bottom):
         require(not direct, "Dexter не попал в выбранный элемент. Ввод отменён")
@@ -248,14 +262,18 @@ def execute(window, valid, source, action, selected, vision=None, expected_conte
             wait_for(lambda: element.CurrentHasKeyboardFocus, "Поле не получило фокус", .8)
         else:
             element.SetFocus()
+            wait_for(lambda: valid() and element.CurrentHasKeyboardFocus, "Поле не получило фокус", .8)
             control.verify(x, y)
         verify_context()
         if selected.fingerprint:
             field = value_of(element)
-            require(element.CurrentHasKeyboardFocus and not element.CurrentIsPassword and
-                    fingerprint(field.CurrentValue) == selected.fingerprint, "Текст изменился. Замена отменена")
+            require(element.CurrentHasKeyboardFocus, "Поле потеряло фокус до замены")
+            require(not element.CurrentIsPassword, "Поле стало защищённым")
+            require(fingerprint(field.CurrentValue) == selected.fingerprint, "Текст изменился. Замена отменена")
             verify_context()
+            mark("input_started")
             field.SetValue(action.text)
+            mark("input")
         elif vision:
             type_text(native, element, action.text)
         else:

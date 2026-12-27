@@ -6,14 +6,21 @@ const log = document.getElementById('log');
 const slots = [[.79,.24],[.24,.74],[.17,.23],[.83,.77]];
 let tiles;
 const tasks = {
+    moving:['Движущиеся кнопки','Нажимайте кнопки по возрастанию.','Первое нажатие','Вся серия','Верных нажатий','Промахи'],
     canvas:['Кнопки на Canvas','Нажимайте цифры по возрастанию. При перезапуске они меняются местами.','Первое нажатие','Вся серия','Верных нажатий','Промахи'],
     stream:['Смена позиции','Дождитесь, пока кнопка START переместится, и нажмите её на новом месте.','Смена позиции','До нажатия','После смены','Промахи'],
     buttons:['Кнопки по порядку','Нажимайте от меньшего номера к большему. Ошибка завершит попытку.','Первое нажатие','Вся серия','Верных нажатий','Промахи'],
     slider:['Настройка ползунка','Перетащите зелёную ручку к оранжевой отметке и отпустите. Допуск ±1.','Захват ручки','Вся попытка','Значение','Отклонение'],
     path:['Ведение по дорожке','Зажмите зелёный маркер и ведите его по дорожке до оранжевого круга.','Захват маркера','Вся попытка','Внутри дорожки','Выходы за край']
 };
-const modeParam = new URLSearchParams(location.search).get('mode');
-const source = new URLSearchParams(location.search).get('source');
+const params = new URLSearchParams(location.search);
+const modeParam = params.get('mode');
+const countPicker = document.getElementById('count');
+const requestedCount = params.get('count');
+if (['4','6','8','12'].includes(requestedCount)) countPicker.value = requestedCount;
+const source = params.get('source');
+const seedParam = params.get('seed');
+const seed = /^\d{1,10}$/.test(seedParam) && Number(seedParam) <= 2147483647 ? Number(seedParam) : null;
 let mode = Object.hasOwn(tasks, modeParam) ? modeParam : 'buttons';
 const sliderGoal = 76;
 const radius = 23;
@@ -36,7 +43,7 @@ function status(text,bad=false) {
 function report() {
     const values = [fmt(result.first_ms),fmt(result.total_ms)];
     if (mode === 'stream') values.splice(0,2,fmt(result.moved_ms),fmt(result.total_ms),fmt(result.reaction_ms),result.misses);
-    if (mode === 'buttons' || mode === 'canvas') values.push(result.order.length+' из 4', result.misses);
+    if (['buttons','canvas','moving'].includes(mode)) values.push(result.order.length+' из '+(result.target_count || 4), result.misses);
     if (mode === 'slider') values.push(result.value+' / 100',result.error == null ? '—' : result.error);
     if (mode === 'path') values.push(result.inside_pct == null ? '—' : percent(result.inside_pct),result.exits);
     metrics.querySelectorAll('dd').forEach((el,i) => {el.textContent = values[i]});
@@ -44,6 +51,7 @@ function report() {
 }
 function finish(success,message) {
     clearTimeout(moveTimer);
+    cancelAnimationFrame(animation);
     result.ok = success;
     result.total_ms = now();
     status(message,!success);
@@ -76,10 +84,22 @@ function pressStream(event) {
     log.textContent = 'START нажат на новом месте';
     finish(true,'Цель нажата');
 }
-function drawButtons() {
+function sceneRandom() {
+    if (seed === null) return Math.random;
+    let state = seed;
+    return () => {
+        state = (state+0x6d2b79f5)|0;
+        let mixed = Math.imul(state^(state>>>15),state|1);
+        mixed ^= mixed+Math.imul(mixed^(mixed>>>7),mixed|61);
+        return ((mixed^(mixed>>>14))>>>0)/4294967296;
+    };
+}
+function drawButtons(random) {
     result.order = [];
     result.intervals_ms = [];
-    slots.forEach(([x,y],i) => {
+    const places = [...slots];
+    slots.forEach((slot,i) => {
+        const [x,y] = seed === null ? slot : places.splice(Math.floor(random()*places.length),1)[0];
         const button = document.createElement('button');
         button.className = 'goal';
         button.style.left = x*100+'%';
@@ -89,7 +109,139 @@ function drawButtons() {
     });
     log.textContent = 'Ждём первое нажатие';
 }
-function drawCanvas() {
+let animation;
+function drawMoving() {
+    const canvas = document.createElement('canvas');
+    const scale = window.devicePixelRatio || 1;
+    canvas.width = width*scale;
+    canvas.height = height*scale;
+    canvas.style.cssText = 'display:block;width:100%;height:100%';
+    field.append(canvas);
+    const ctx = canvas.getContext('2d');
+    ctx.scale(scale,scale);
+    const radius = Math.max(1,Math.min(28,Math.floor(Math.min(width,height)/10)));
+    const inset = radius+4;
+    const balls = [];
+    result.order = [];
+    result.intervals_ms = [];
+    result.target_count = Number(countPicker.value);
+    result.diameter_px = radius*2;
+    result.run_id = crypto.randomUUID();
+    for (let number=1;number<=result.target_count;number++) {
+        const angle = Math.random()*2*Math.PI;
+        const speed = 64+Math.random()*48;
+        let best;
+        for (let i=0;i<80;i++) {
+            const x = inset+Math.random()*(width-2*inset);
+            const y = inset+Math.random()*(height-2*inset);
+            const gap = Math.min(...balls.map(b=>Math.hypot(x-b.x,y-b.y)));
+            if (!best || gap>best.gap) best = {x,y,gap};
+            if (gap>Math.min(width,height)*.32) break;
+        }
+        balls.push({...best,number,speed,vx:speed*Math.cos(angle),vy:speed*Math.sin(angle)});
+    }
+    function step(dt) {
+        for (const b of balls) {
+            const x = b.x+b.vx*dt, y = b.y+b.vy*dt;
+            if (x<inset || x>width-inset) b.vx *= -1;
+            if (y<inset || y>height-inset) b.vy *= -1;
+            b.x = clamp(x,inset,width-inset);
+            b.y = clamp(y,inset,height-inset);
+        }
+        for (let i=0;i<balls.length;i++) {
+            const a = balls[i];
+            for (let j=i+1;j<balls.length;j++) {
+                const b = balls[j];
+                const dx = a.x-b.x, dy = a.y-b.y;
+                const d = Math.hypot(dx,dy);
+                if (d>=2*radius+8 || !d) continue;
+                const nx = dx/d, ny = dy/d;
+                const approach = (a.vx-b.vx)*nx+(a.vy-b.vy)*ny;
+                if (approach>=0) continue;
+                a.vx -= approach*nx;
+                a.vy -= approach*ny;
+                b.vx += approach*nx;
+                b.vy += approach*ny;
+                for (const ball of [a,b]) {
+                    const angle = Math.atan2(ball.vy,ball.vx);
+                    ball.vx = ball.speed*Math.cos(angle);
+                    ball.vy = ball.speed*Math.sin(angle);
+                }
+            }
+        }
+    }
+    function paint() {
+        ctx.clearRect(0,0,width,height);
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.font = 'bold '+Math.round(radius*1.04)+'px system-ui';
+        for (const b of balls) {
+            const attempt = result.attempts[b.number-1];
+            const hit = attempt?.button===b.number;
+            for (let i=3;i>=0;i--) {
+                ctx.beginPath();
+                ctx.arc(b.x-b.vx*i*.085,b.y-b.vy*i*.085,radius*(1-i*.13),0,2*Math.PI);
+                ctx.fillStyle = i ? 'rgba(25,145,111,.09)' : attempt ? (hit ? '#d9f4e7' : '#fce5dc') : '#10594d';
+                ctx.fill();
+            }
+            ctx.fillStyle = attempt ? (hit ? '#10594d' : '#ae3921') : '#fff';
+            ctx.fillText(attempt ? (hit ? '✓' : '×') : String(b.number),b.x,b.y-radius*.04);
+        }
+        const latest = result.attempts.at(-1);
+        if (latest && latest.button!==latest.expected && now()-latest.ms<320) {
+            const {x,y} = latest;
+            ctx.strokeStyle = '#d04423';
+            ctx.lineWidth = 3;
+            ctx.beginPath();
+            ctx.moveTo(x-6,y-6);
+            ctx.lineTo(x+6,y+6);
+            ctx.moveTo(x-6,y+6);
+            ctx.lineTo(x+6,y-6);
+            ctx.stroke();
+        }
+    }
+    let previous = performance.now();
+    function frame(time) {
+        let dt = Math.min(.1,Math.max(0,(time-previous)/1000));
+        previous = time;
+        while (dt>0) {
+            const slice = Math.min(dt,.012);
+            step(slice);
+            dt -= slice;
+        }
+        paint();
+        animation = requestAnimationFrame(frame);
+    }
+    log.textContent = 'Диаметр '+result.diameter_px+' пкс · скорость 64–112 пкс/с';
+    canvas.addEventListener('pointerdown',event=>{
+        if (!event.isTrusted || !event.isPrimary || result.ok!==null || event.button!==0) return;
+        const bounds = canvas.getBoundingClientRect();
+        const x = (event.clientX-bounds.left)*width/bounds.width;
+        const y = (event.clientY-bounds.top)*height/bounds.height;
+        const distance = b => Math.hypot(x-b.x,y-b.y);
+        const expected = balls[result.attempts.length];
+        const hit = balls.find(b=>distance(b)<=radius);
+        const attempt = {button:hit?.number ?? null,ms:now(),expected:expected.number,
+                         x,y,distance_px:Math.round(distance(expected)*10)/10};
+        result.first_ms ??= attempt.ms;
+        result.attempts.push(attempt);
+        if (result.attempts.length>1) result.intervals_ms.push(Math.round((attempt.ms-result.attempts.at(-2).ms)*10)/10);
+        if (hit===expected) result.order.push(expected.number);
+        else result.misses++;
+        log.textContent = result.attempts.map(a=>a.expected+(a.expected===a.button ? ' ✓' : ' ×')).join('  ·  ');
+        if (result.attempts.length===result.target_count) {
+            result.completed = true;
+            finish(!result.misses,'Серия завершена · '+result.order.length+' из '+result.target_count);
+        } else {
+            status('Следующая кнопка — '+(expected.number+1));
+            report();
+        }
+        paint();
+    });
+    paint();
+    animation = requestAnimationFrame(frame);
+}
+function drawCanvas(random) {
     result.order = [];
     result.intervals_ms = [];
     const canvas = document.createElement('canvas');
@@ -104,8 +256,8 @@ function drawCanvas() {
     const places = [[.23,.26],[.77,.26],[.23,.74],[.77,.74]];
     const w = Math.min(196,width*.28), h = Math.min(120,height*.31);
     tiles = Array.from({length:4},(_,i) => {
-        const [cx,cy] = places.splice(Math.floor(Math.random()*places.length),1)[0];
-        const x = width*(cx+.1*(Math.random()-.5)), y = height*(cy+.06*(Math.random()-.5));
+        const [cx,cy] = places.splice(Math.floor(random()*places.length),1)[0];
+        const x = width*(cx+.1*(random()-.5)), y = height*(cy+.06*(random()-.5));
         const number = i+1;
         function paint(done) {
             ctx.beginPath();
@@ -232,6 +384,7 @@ function down(event) {
     if (!event.isTrusted || !event.isPrimary || result.ok !== null || dragId !== null) return;
     result.first_ms ??= now();
     if (event.button !== 0) {result.misses++; return finish(false,'Неверная кнопка мыши')}
+    if (mode === 'moving') return;
     if (mode === 'buttons' || mode === 'canvas') return press(event);
     if (mode === 'stream') return pressStream(event);
     last = local(event);
@@ -286,9 +439,11 @@ function cancel() {
 }
 function reset(next=mode) {
     clearTimeout(moveTimer);
+    cancelAnimationFrame(animation);
     cancel();
     mode = next;
     result = {mode,ok:null,first_ms:null,total_ms:null,misses:0,attempts:[],events:0,max_gap_ms:0};
+    if (mode !== 'moving' && seed !== null) result.seed = seed;
     dragId = null;
     crossed = false;
     samples = new Set();
@@ -296,7 +451,8 @@ function reset(next=mode) {
     const [heading,hint,...labels] = tasks[mode];
     const variant = source === 'static' ? 'Один снимок' : source === 'stream' ? 'Поток кадров' : '';
     document.querySelector('h1').textContent = mode === 'stream' && variant ? heading+' · '+variant : heading;
-    document.getElementById('guide').textContent = hint;
+    document.getElementById('guide').textContent = mode === 'canvas' && seed !== null
+        ? 'Нажимайте цифры по возрастанию.' : hint;
     metrics.replaceChildren(...labels.map(label => {
         const item = document.createElement('div');
         const dt = document.createElement('dt');
@@ -304,7 +460,11 @@ function reset(next=mode) {
         item.append(dt,document.createElement('dd'));
         return item;
     }));
-    status('Готово к старту');
+    document.getElementById('count-picker').hidden = mode!=='moving';
+    if (mode==='moving') {
+        document.getElementById('guide').textContent = 'Нажимайте от 1 до '+countPicker.value+' по порядку. Одна попытка на каждую кнопку.';
+    }
+    status(mode==='moving' ? 'Первая кнопка — 1' : 'Готово к старту');
     field.replaceChildren();
     field.dataset.mode = mode;
     width = field.clientWidth;
@@ -312,8 +472,10 @@ function reset(next=mode) {
     svg = document.createElementNS('http://www.w3.org/2000/svg','svg');
     svg.setAttribute('aria-hidden','true');
     field.append(svg);
-    if (mode === 'buttons') drawButtons();
-    else if (mode === 'canvas') drawCanvas();
+    const random = sceneRandom();
+    if (mode === 'moving') drawMoving();
+    else if (mode === 'buttons') drawButtons(random);
+    else if (mode === 'canvas') drawCanvas(random);
     else if (mode === 'stream') drawStream();
     else drawMotion();
     report();
@@ -328,6 +490,7 @@ field.addEventListener('contextmenu',e=>e.preventDefault());
 window.addEventListener('blur',cancel);
 document.querySelectorAll('[data-test]').forEach(button=>button.onclick=()=>reset(button.dataset.test));
 document.getElementById('reset').onclick=()=>reset();
+countPicker.onchange = () => reset('moving');
 window.addEventListener('keydown',e=>{if(e.code==='KeyR' && !e.repeat && !e.ctrlKey && !e.metaKey && !e.altKey)reset()});
 new ResizeObserver(()=>{
     if (field.clientWidth!==width || field.clientHeight!==height) reset();

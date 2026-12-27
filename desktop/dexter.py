@@ -1,14 +1,15 @@
 from io import BytesIO
 from os import environ
-from threading import Event
+from threading import Event, Lock, Thread
 from time import perf_counter
+from typing import Literal
 
 from PIL import Image, ImageOps
 from vla_client.screen import ScreenPoint
 from vla_client.session import EndRule, FixedEndpoint, Phase, PointerHow
 from vla_protocol import Platform, Rect
 
-from .dexter_stream import LiveFrames, StreamSession
+from .dexter_stream import GesturePointer, GestureSession, LiveFrames, StreamSession
 
 
 DISPLAY = Rect(0, 0, 1366, 768)
@@ -186,3 +187,155 @@ class Dexter:
             if stream:
                 stream.clear()
             self.frame.stop()
+
+
+class GestureDexter:
+    def __init__(self):
+        self.session = None
+        self.busy = Lock()
+
+    def close(self):
+        session, self.session = self.session, None
+        if session is not None:
+            session.desktop.stop()
+            Thread(target=session.close, name="dexter-disconnect", daemon=True).start()
+
+    def gesture(
+        self, image, instruction, stop, timeout, preview, *, capture, fps, valid, emit,
+        single_click: Literal["left", "right"] | None = None,
+    ):
+        if single_click not in (None, "left", "right"):
+            raise ValueError("Для одиночного клика укажите left или right")
+        if not self.busy.acquire(blocking=False):
+            raise RuntimeError("Уже выполняется жест Dexter")
+        try:
+            return self._gesture(image, instruction, stop, timeout, preview, capture, fps, valid, emit, single_click)
+        except BaseException:
+            self.close()
+            raise
+        finally:
+            self.busy.release()
+
+    def _ready(self, pointer, stop, deadline, check):
+        if self.session is not None and self.session.state().phase != Phase.READY:
+            self.close()
+        if self.session is None:
+            self.session = GestureSession(
+                FixedEndpoint(ENDPOINT, environ.get("DEXTER_SERVER_KEY")),
+                pointer, StaticFrame(), Platform.WINDOWS, "0.1.2",
+            )
+            self.session.open()
+        else:
+            self.session.desktop = pointer
+        session = self.session
+        while session.state().phase != Phase.READY:
+            if session.state().phase in (Phase.FAILED, Phase.CLOSED):
+                raise RuntimeError("Сервер Dexter недоступен")
+            check()
+            stop.wait(min(.02, max(0, deadline - perf_counter())))
+        return session
+
+    def _gesture(self, image, instruction, stop, timeout, preview, capture, fps, valid, emit, single_click):
+        started = perf_counter()
+        deadline = started + timeout
+        if not instruction.strip() or not 0 < fps < float("inf"):
+            raise ValueError("Нужны инструкция и положительная частота кадров")
+        rule = EndRule.STATUS if single_click is None else EndRule.RELEASE
+        pointer = GesturePointer(DISPLAY, end_rule=rule)
+        size = image.size
+
+        def active():
+            return not stop.is_set() and not pointer.cancel.is_set() and perf_counter() < deadline
+
+        def check():
+            if not active() or not valid() or not active():
+                raise RuntimeError("Жест Dexter остановлен или истекло время")
+
+        check()
+        session = self._ready(pointer, stop, deadline, check)
+
+        def check_play():
+            check()
+            if session.state().phase != Phase.READY:
+                raise RuntimeError("Связь с Dexter прервана, повтор жеста отключён")
+
+        def publish(fresh, captured_at):
+            check_play()
+            if fresh.size != size:
+                raise RuntimeError("Размер кадра Dexter изменился")
+            projected = Projection(fresh)
+            check_play()
+            if not pointer.result.done():
+                frame = stream.publish(fresh, projected.jpeg, captured_at=captured_at)
+                if preview and frame.change_number == frame.number:
+                    preview(frame.jpeg)
+            return projected
+
+        check_play()
+        ready = perf_counter()
+        interval = 1 / fps
+        stream = LiveFrames(DISPLAY, fps, None, active)
+        session.stream = stream
+        try:
+            if ready - started >= interval:
+                started_frame = perf_counter()
+                image = capture()
+            else:
+                started_frame = started
+            encoding = perf_counter()
+            projection = publish(image, started_frame)
+            encoded = perf_counter()
+            check_play()
+            sent = perf_counter()
+            pointer.start(session, instruction, deadline)
+            due = sent + interval
+            count = 0
+            first = None
+            held = False
+            pressed_at = None
+            while not pointer.result.done():
+                check_play()
+                now = perf_counter()
+                command = pointer.receive(max(0, min(.02, due - now, deadline - now)))
+                if command is not None:
+                    check_play()
+                    x, y = projection.original(command.position)
+                    if single_click is not None:
+                        other_down = command.right_down if single_click == "left" else command.left_down
+                        if other_down or command.scroll_ticks:
+                            raise RuntimeError("Dexter предложил другую кнопку или прокрутку")
+                        if pressed_at is not None and (not held or pressed_at != (x, y)):
+                            raise RuntimeError("Dexter предложил повтор или перетаскивание вместо одиночного клика")
+                    if first is None:
+                        first = perf_counter()
+                    emit(x, y, command.left_down, command.right_down, command.scroll_ticks)
+                    count += 1
+                    held = command.left_down or command.right_down
+                    if held and pressed_at is None:
+                        pressed_at = x, y
+                    check_play()
+                    pointer.acknowledge()
+                if not pointer.result.done() and perf_counter() >= due:
+                    check_play()
+                    captured_at = perf_counter()
+                    publish(capture(), captured_at)
+                    due = captured_at + interval
+            end = pointer.result.result()
+            check_play()
+            expected = PointerHow.COMPLETE if single_click is None else PointerHow.RELEASED
+            if end.how != expected:
+                raise RuntimeError(f"Dexter не подтвердил жест ({end.how.value})")
+            if single_click is not None and pressed_at is None:
+                raise RuntimeError("Dexter не нажал ожидаемую кнопку")
+            if not count or held:
+                raise RuntimeError("Dexter не завершил жест или не отпустил кнопку")
+            return dict(
+                stream.metrics(), commands=count, end_rule=rule.value, pointer_how=end.how.value,
+                ready_ms=round((ready - started) * 1000, 1),
+                initial_frame_ms=round((encoded - encoding) * 1000, 1), first_command_ms=round((first - sent) * 1000, 1),
+                prediction_ms=round((perf_counter() - sent) * 1000, 1),
+            )
+        finally:
+            pointer.stop()
+            session.stream = None
+            stream.clear()

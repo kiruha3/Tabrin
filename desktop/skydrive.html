@@ -26,6 +26,7 @@ h2{font-size:18px;font-weight:650;letter-spacing:-.3px}
 .state:before{content:"";width:8px;height:8px;background:#269769;border-radius:100%}
 .state.bad{background:#ffede5;color:#983b21}.state.bad:before{background:#d56340}
 .state.busy:before{background:#d5881d}
+.state.series{white-space:normal}.state.series:before{flex-shrink:0}
 small,.hint{color:var(--soft);font-size:13px;line-height:1.5}
 #chat{margin:26px 0 24px;flex:1;overflow:auto;max-height:460px;scrollbar-width:thin}
 #intro{max-width:440px;margin:36px auto 28px;text-align:center}
@@ -45,11 +46,13 @@ button:focus-visible,select:focus-visible,textarea:focus-visible,a:focus-visible
 .composer:focus-within{border-color:var(--green);box-shadow:0 0 0 3px #def3e7}
 textarea{display:block;width:100%;border:0;outline:none!important;resize:vertical;min-height:72px;max-height:170px;padding:4px 5px;background:none;font-size:16px}
 #voice{padding:10px}#voice[aria-pressed=true]{background:#ffdcd6}
-#notice{margin:9px 3px 0;min-height:20px}
+#voicePreview{min-width:0;overflow-wrap:anywhere}#voiceEdit{flex-shrink:0}
+#notices{margin:9px 3px 0;min-height:20px}
 label{display:block;font-size:13px;color:var(--soft);font-weight:600;margin:15px 0 6px}
 select{display:block;width:100%;background:#fbfcfa;border:1px solid var(--line);border-radius:10px;padding:10px 12px;font-size:14px}
 #settings .row{gap:10px}#settings .row>div{flex:1;min-width:0}
 #metrics{border-top:1px solid var(--line);margin-top:22px;padding-top:18px}
+#taskMetrics{border-top:1px solid var(--line);margin-top:16px;padding-top:12px}
 dl{display:grid;grid-template-columns:1fr 1fr;gap:16px;margin:15px 0}
 dt{font-size:13px;color:var(--soft)}dd{margin:1px 0;font-weight:650;font-size:22px;letter-spacing:-.5px;font-variant-numeric:tabular-nums}
 #breakdown{height:7px;border-radius:8px;background:#dfe7df;overflow:hidden;display:flex;margin-bottom:10px}
@@ -60,6 +63,8 @@ dt{font-size:13px;color:var(--soft)}dd{margin:1px 0;font-weight:650;font-size:22
 .bubble small{display:block;margin-top:8px}
 .entry{border-top:1px solid var(--line);padding:8px 0;gap:22px;white-space:normal}
 .entry span{font-size:13px;font-weight:600;white-space:nowrap;color:var(--green)}
+.entry.gesture{overflow-wrap:anywhere}.entry.gesture span{white-space:normal;text-align:right}
+#benchExamples{flex-wrap:wrap}
 .error{color:#953719}
 #scope{display:block;margin-top:10px}
 #refresh{border:none;padding:4px 0;color:var(--green);font-weight:600;font-size:13px}
@@ -91,46 +96,78 @@ details[open] summary{margin-bottom:12px}
 <form id="compose">
 <div id="examples">
 <button type="button" id="newTask" hidden>Новая задача</button>
+<button type="button" data-scene="moving">Движущиеся кнопки</button>
+<button type="button" data-scene="buttons">Статичные кнопки</button>
 <button type="button" data-scene="auto">Показать окно</button>
 <button type="button" data-scene="browser">Открыть браузер</button>
 </div>
 <div class="composer">
 <textarea aria-label="Команда" id="goal" maxlength="800" rows="2" placeholder="Например, открой настройки в Блокноте" required></textarea>
 <div class="actions">
-<div class="controls"><button type="button" id="voice" title="Диктовка через браузер" aria-label="Диктовка" aria-pressed="false"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><rect x="9" y="2" width="6" height="13" rx="3"/><path d="M5 10v2a7 7 0 0 0 14 0v-2M12 19v3M9 22h6"/></svg></button><small>Enter ↵</small></div>
+<div class="controls"><button type="button" id="voice" title="Включить микрофон" aria-label="Включить микрофон" aria-pressed="false"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><rect x="9" y="2" width="6" height="13" rx="3"/><path d="M5 10v2a7 7 0 0 0 14 0v-2M12 19v3M9 22h6"/></svg></button><small>Enter ↵</small></div>
 <button class="primary" id="send" disabled>Запустить <span>↑</span></button><button type="button" id="stop" hidden>Остановить · Esc</button>
 </div>
 </div>
-<div class="hint" id="notice" aria-live="polite"></div>
+<div id="voiceStatus" class="hint" role="status"></div>
+<div class="controls"><div id="voicePreview" class="hint"></div><button type="button" id="voiceEdit" hidden>Исправить текст</button></div>
+<div class="hint" id="notices"><div id="dataScope"></div><div id="notice" aria-live="polite"></div><div id="discardNotice" aria-live="polite"></div></div>
 </form>
 </section>
 <aside>
 <details id="settings">
 <summary>Настройки</summary>
+<div id="modelSettings">
 <button id="refresh">Обновить список</button>
 <label for="provider">Провайдер</label>
 <select id="provider"><option value="dream">DreamAgent API</option><option value="ollama">Ollama · локально</option></select>
 <label for="model">Модель</label><select id="model"></select>
+</div>
 <label for="scene">Где выполнять</label>
-<select id="scene"><option value="auto">Авто · выбор модели</option><option value="window">Выбранное окно Windows</option><option value="browser">Новый браузер</option><option value="buttons">Стенд · четыре кнопки</option><option value="canvas">Стенд · Canvas</option><option value="stream">Стенд · движущаяся цель</option></select>
+<select id="scene"><option value="auto">Авто · выбор модели</option><option value="window">Выбранное окно Windows</option><option value="browser">Новый браузер</option><option value="moving">Стенд · движущиеся кнопки</option><option value="buttons">Стенд · статичные кнопки</option><option value="canvas">Стенд · Canvas</option><option value="stream">Стенд · движущаяся цель</option><option value="slider">Стенд · ползунок</option><option value="path">Стенд · дорожка</option></select>
 <div id="canvasSource" hidden>
-<label for="surface">Где проверять Canvas</label>
+<label for="surface">Где выполнять стенд</label>
 <select id="surface"><option value="windows">Окно Windows · мышь</option><option value="browser">Вкладка стенда · без мыши</option></select>
+</div>
+<div hidden>
+<label for="target_count">Количество кнопок</label>
+<select id="target_count"><option value="4">4</option><option value="6">6</option><option value="8" selected>8</option><option value="12">12</option></select>
 </div>
 <div id="win" hidden><label for="hwnd">Окно для одной задачи</label><select id="hwnd"></select></div>
 <div class="row">
 <div><label for="mode">План</label><select id="mode"><option value="batch">Серия</option><option value="single">По шагам</option></select></div>
+<div hidden><label for="planning">Планирование</label><select id="planning"><option value="batch">Пакетное</option><option value="stream">Потоковое</option></select></div>
 <div><label for="engine">Ввод</label><select id="engine"><option value="direct">Dexter напрямую</option><option value="dexter">Dexter + UIA</option><option value="uia">Windows UIA</option></select></div>
 </div>
+<div hidden>
+<label for="pointer">Управление мышью</label>
+<select id="pointer" aria-describedby="pointerHelp"><option value="gesture">Жесты Dexter</option><option value="locate">Одиночный клик</option></select>
+<small id="pointerHelp"></small>
+</div>
+<div hidden>
+<label for="stream_fps">Частота кадров Dexter</label>
+<select id="stream_fps" aria-describedby="visualRateHint"><option value="0">Одиночный кадр</option><option value="5">5 кадров/с</option><option value="10">10 кадров/с</option><option value="15">15 кадров/с</option></select>
+<small id="visualRateHint">Частота кадров для визуального наведения. Планирование настраивается отдельно.</small>
+</div>
 <small id="scope"></small>
+<label for="voiceMode">Микрофон</label>
+<select id="voiceMode" aria-describedby="voiceHelp"><option value="dictation">Диктовка в поле</option><option value="command">Голосовые команды</option></select>
+<small id="voiceHelp">Микрофон включается кнопкой на одну фразу. Браузер может отправлять звук своей службе распознавания. В режиме команд финальная фраза запускает задачу. Для голосовой остановки включите микрофон и скажите «стоп».</small>
 <label>Проверки</label>
-<div class="controls"><button type="button" data-scene="buttons">Четыре кнопки</button><button type="button" data-scene="canvas">Canvas</button><button type="button" data-scene="stream">Движущаяся цель</button></div>
+<div class="controls" id="benchExamples"><button type="button" data-scene="moving">Движущиеся кнопки</button><button type="button" data-scene="buttons">Статичные кнопки</button><button type="button" data-scene="canvas">Canvas</button><button type="button" data-scene="stream">Движущаяся цель</button><button type="button" data-scene="slider">Ползунок</button><button type="button" data-scene="path">Дорожка</button></div>
 </details>
 <div id="activeMode"></div>
 <div id="metrics"><h2>Последняя задача</h2>
-<dl><div><dt>Всё время</dt><dd id="total">—</dd></div><div><dt>Модель</dt><dd id="think">—</dd></div><div><dt>Запросы</dt><dd id="calls">—</dd></div><div><dt>Токены</dt><dd id="tokens">—</dd></div></dl>
+<dl><div><dt>Всё время</dt><dd id="total">—</dd></div><div><dt>Модель</dt><dd id="think">—</dd></div><div><dt>Запросы</dt><dd id="calls">—</dd></div><div><dt>Токены</dt><dd id="tokens">—</dd></div>
+<div hidden><dt title="От запуска до первого полезного ввода">Первый ввод</dt><dd id="first_action_ms"></dd></div>
+<div hidden><dt>Первый токен</dt><dd id="first_token_ms"></dd></div>
+<div hidden><dt>Первый готовый шаг</dt><dd id="first_step_ms"></dd></div></dl>
+<p class="hint" id="planningResult" hidden></p>
 <div id="breakdown"><div id="llm"></div><div id="input"></div></div>
-<small id="summary">Здесь появится время планирования и выполнения.</small></div>
+<small id="summary">Здесь появится время планирования и выполнения.</small>
+<div id="taskMetrics" hidden>
+<h2>Вся задача</h2>
+<dl><div><dt>Время работы</dt><dd id="task_ms">—</dd></div><div><dt>Ожидание ответа пользователя</dt><dd id="user_wait_ms">—</dd></div><div><dt>Запросы</dt><dd id="task_calls">—</dd></div><div><dt>Токены</dt><dd id="task_tokens">—</dd></div></dl>
+</div></div>
 </aside>
 </div>
 </main>

@@ -241,6 +241,12 @@ def key_event(vk, up=False):
     return Input(kind=1, keyboard=Keyboard(vk, 0, 2 if up else 0))
 
 
+def mark_input():
+    if __package__:
+        from .sky_metrics import mark
+        mark("input")
+
+
 class NativeInput:
     def __enter__(self):
         c.set_last_error(0)
@@ -267,15 +273,39 @@ class NativeInput:
         )
         count = len(events)
         sent = user.SendInput(count, (Input * count)(*events), c.sizeof(Input))
-        require(sent == count, "Ввод не подтверждён, повтор отключён")
+        if sent:
+            mark_input()
+        if sent != count:
+            if sent and events[sent - 1].kind == 0 and events[sent - 1].mouse.flags & 2:
+                release = Input(mouse=Mouse(flags=4))
+                user.SendInput(1, c.byref(release), c.sizeof(Input))
+            held = {}
+            for event in events[:sent]:
+                if event.kind != 1:
+                    continue
+                key = event.keyboard
+                code = key.key, key.scan
+                if key.flags & 2:
+                    held.pop(code, None)
+                else:
+                    held[code] = key.flags
+            for (vk, scan), flags in reversed(held.items()):
+                release = Input(kind=1, keyboard=Keyboard(vk, scan, flags | 2))
+                user.SendInput(1, c.byref(release), c.sizeof(Input))
+            raise InputSent("Ввод не подтверждён, повтор отключён")
 
     def click(self, control, x, y):
         left, top, width, height = desktop_bounds()
         dx, dy = absolute_axis(x, left, width), absolute_axis(y, top, height)
         control.verify(x, y)
+        if __package__:
+            from .sky_metrics import check_cursor, moved_to
+            check_cursor(cursor())
         self._send(
             [Input(mouse=Mouse(dx, dy, 0, 0xC001)), Input(mouse=Mouse(flags=2)), Input(mouse=Mouse(flags=4))]
         )
+        if __package__:
+            moved_to(x, y)
 
     def fill_empty(self, control, text):
         guard()
@@ -291,6 +321,7 @@ class NativeInput:
             "Редактор сменился или уже содержит текст",
         )
         field.SetValue(text)
+        mark_input()
 
     def stroke(self, control, points, *, fast=False):
         require(

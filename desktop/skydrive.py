@@ -4,11 +4,14 @@ import os
 import re
 from time import perf_counter
 from typing import Literal
+from uuid import uuid4
 
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from .quick import Plan, elapsed
+from . import sky_metrics, sky_provider, sky_queue
+from .sky_metrics import mark
 
 
 DREAM = "https://aimos.dreamagent.ru/v1"
@@ -26,8 +29,13 @@ class Task(BaseModel):
     goal: str = Field(min_length=1, max_length=800)
     provider: Literal["dream", "ollama"] = "dream"
     model: str = Field(default=DEFAULT, pattern=MODEL_ID)
+    planning: Literal["batch", "stream"] = "batch"
+    pointer: Literal["locate", "gesture"] = "locate"
+    stream_fps: int = Field(default=0, ge=0, le=15, strict=True)
+    target_count: Literal[4, 6, 8, 12] | None = None
+    seed: int | None = Field(default=None, ge=0, le=2147483647, strict=True)
     mode: Literal["batch", "single"] = "batch"
-    scene: Literal["auto", "buttons", "stream", "window", "browser", "canvas"] = "buttons"
+    scene: Literal["auto", "buttons", "stream", "window", "browser", "canvas", "moving", "slider", "path"] = "buttons"
     hwnd: int | None = Field(default=None, gt=0, le=0xFFFFFFFF)
     previous_app: str | None = Field(default=None, max_length=80)
     surface: Literal["windows", "browser"] = "windows"
@@ -37,10 +45,25 @@ class Task(BaseModel):
     def check_target(self):
         if (self.scene == "window") != bool(self.hwnd):
             raise ValueError("Укажите одно окно")
-        if self.surface == "browser" and self.scene != "canvas":
+        if self.surface == "browser" and self.scene not in ("canvas", "moving"):
             raise ValueError("Для этого режима требуется окно Windows")
-        if self.scene == "canvas":
+        if self.scene == "moving":
+            self.seed = None
+            self.target_count = self.target_count or 8
+        elif self.target_count is not None:
+            raise ValueError("Количество целей доступно для движущихся кнопок")
+        if self.scene in ("canvas", "moving"):
             self.engine = "direct"
+        if self.scene in ("slider", "path"):
+            self.engine = "direct"
+            self.pointer = "gesture"
+        if self.pointer == "gesture" and (self.surface != "windows" or self.engine != "direct"
+                                          or self.scene not in ("auto", "window", "buttons", "canvas", "moving", "slider", "path")):
+            raise ValueError("Для жестов Dexter нужен прямой ввод в окне Windows")
+        if self.stream_fps and (self.engine != "direct" or self.scene not in ("auto", "window")):
+            raise ValueError("Поток кадров поддерживается для прямого наведения в окне")
+        if self.planning == "stream" and (self.engine != "direct" or self.scene not in ("window", "auto", "buttons", "canvas", "moving")):
+            raise ValueError("Потоковый план поддерживается только в прямом режиме")
         if self.provider == "dream" and not self.model.startswith("gpt-"):
             raise ValueError("Выберите GPT")
         return self
@@ -57,7 +80,7 @@ def connection(provider):
     key = os.getenv("DREAM_API_KEY") or os.getenv("DREAMAGENT_API_KEY")
     if not key:
         raise RuntimeError("Укажите DREAM_API_KEY или DREAMAGENT_API_KEY для DreamAgent")
-    return DREAM, {"Authorization": "Bearer " + key}
+    return DREAM, {"Authorization": "Bearer " + key, "X-Conversation-Id": str(uuid4())}
 
 
 async def request(client, provider, path, body=None):
@@ -76,7 +99,7 @@ async def request(client, provider, path, body=None):
 
 
 async def models(provider):
-    async with httpx.AsyncClient(timeout=8, trust_env=False) as client:
+    async with sky_provider.client_for(provider, timeout=8) as client:
         data = await request(client, provider, "/models")
     items = data.get("data")
     if not isinstance(items, list):
@@ -104,9 +127,22 @@ async def complete(client, task, prompt, context, calls):
     else:
         body.update(max_tokens=320, temperature=0)
     started = perf_counter()
-    data = await request(client, task.provider, "/chat/completions", body)
-    usage = data.get("usage") or {}
-    calls.append(dict(ms=elapsed(started), tokens=usage.get("total_tokens") if isinstance(usage, dict) else None))
+    call = dict(ms=0, tokens=None)
+    calls.append(call)
+    mark("request")
+    try:
+        data = await request(client, task.provider, "/chat/completions", body)
+    finally:
+        call["ms"] = elapsed(started)
+        mark("response")
+    usage = data.get("usage")
+    if isinstance(usage, dict):
+        details = usage.get("prompt_tokens_details")
+        for key, value in (("tokens", usage.get("total_tokens")), ("input_tokens", usage.get("prompt_tokens")),
+                           ("output_tokens", usage.get("completion_tokens")),
+                           ("cached_tokens", details.get("cached_tokens") if isinstance(details, dict) else None)):
+            if type(value) is int and value >= 0:
+                call[key] = value
     try:
         choice = data["choices"][0]
         if choice.get("finish_reason") not in ("stop", None):
@@ -122,7 +158,9 @@ async def decide(client, task, visible, completed, calls):
     context = dict(goal=task.goal, visible=visible, pressed=completed[-3:])
     prompt = PROMPT + f"\nВерни максимум {limit} кнопок."
     content = await complete(client, task, prompt, context, calls)
-    return decode(content, visible, completed, limit)
+    result = decode(content, visible, completed, limit)
+    mark("first_step")
+    return result
 
 
 def window_state(window, task):
@@ -158,7 +196,7 @@ def action(task, label, area, count):
 async def drive(task, report, observe, execute, valid):
     completed = []
     pending = []
-    async with httpx.AsyncClient(timeout=22, trust_env=False) as client:
+    async with sky_provider.client_for(task.provider) as client:
         while len(completed) < 8:
             if not valid():
                 raise RuntimeError("Остановлено")
@@ -175,6 +213,7 @@ async def drive(task, report, observe, execute, valid):
             if visible.count(label) != 1 or not valid():
                 raise RuntimeError("Цель изменилась или доступ отозван")
             step = action(task, label, area, len(completed)+1)
+            mark("step")
             result = await execute(step)
             if not result["ok"]:
                 report["input_sent"] = result.get("input_sent", False)
@@ -197,7 +236,7 @@ async def open_browser(chromium, task, report, valid, planned=False):
         raise RuntimeError("В этом режиме доступна команда «Открой браузер»")
     buttons = ["Открыть браузер"]
     if not planned:
-        async with httpx.AsyncClient(timeout=22, trust_env=False) as client:
+        async with sky_provider.client_for(task.provider) as client:
             buttons = await decide(client, task, buttons, [], report["calls"])
     if not buttons or not valid():
         raise RuntimeError("Открытие браузера отменено")
@@ -207,6 +246,7 @@ async def open_browser(chromium, task, report, valid, planned=False):
         page = await browser.new_page(no_viewport=True)
         if page.is_closed() or not valid():
             raise RuntimeError("Открытие браузера отменено")
+        mark("input")
         report["steps"].append(dict(label=buttons[0], action="launch", ms=elapsed(start), verified=True))
     except BaseException:
         await browser.close()
@@ -228,44 +268,51 @@ def prepare_window(hwnd):
 async def plan_pointer(task, apps, report):
     from . import sky_pointer
 
-    context = dict(goal=task.goal, apps=apps)
-    if task.previous_app in apps:
-        context["previous_app"] = task.previous_app
-    async with httpx.AsyncClient(timeout=22, trust_env=False) as client:
+    context = sky_queue.pointer_context(task, apps)
+    async with sky_provider.client_for(task.provider) as client:
         content = await complete(client, task, sky_pointer.PROMPT, context, report["calls"])
-    return sky_pointer.decode(content)
+    plan = sky_pointer.decode(content)
+    mark("first_step")
+    return plan
 
 
 async def route_window(task, report, worker, chromium, valid, resume=None):
-    from .sky_agent import work
-    from .sky_windows import ROUTER, Route, activate, choose, inventory
+    from .sky_windows import ROUTER, Route, choose, inventory
 
     if resume:
-        choice = resume.window
-        route = Route(action="work", app=choice[0])
-    else:
-        available = await worker(inventory, task.goal, task.hwnd)
-        if task.engine == "direct":
-            route = await plan_pointer(task, sorted({item[0] for item in available}), report)
+        route = Route(action="work", app=resume.window[0])
+        return await run_window(task, report, worker, chromium, valid, route, resume.window, resume)
+    available = await worker(inventory, task.goal, task.hwnd)
+    apps = sorted({item[0] for item in available})
+    if task.engine == "direct":
+        async with sky_queue.planning(task, apps, report, valid, plan_pointer) as (route, targets, active):
             choice = choose(route, available, task.hwnd)
             if choice:
                 report["selected_app"] = choice[0]
-        elif task.hwnd:
-            choice = available[0]
-            route = Route(action="work", app=choice[0])
-        else:
-            context = dict(goal=task.goal, apps=sorted({item[0] for item in available}))
-            if task.previous_app in context["apps"]:
-                context["previous_app"] = task.previous_app
-            async with httpx.AsyncClient(timeout=22, trust_env=False) as client:
-                answer = await complete(client, task, ROUTER, context, report["calls"])
-            try:
-                route = Route.model_validate_json(answer)
-            except ValidationError:
-                raise RuntimeError("Не удалось определить окно. Уточните команду") from None
-            if route.app.lower() in context["apps"]:
-                report["selected_app"] = route.app.lower()
-            choice = choose(route, available, task.hwnd)
+            return await run_window(task, report, worker, chromium, active, route, choice, targets=targets)
+    if task.hwnd:
+        choice = available[0]
+        route = Route(action="work", app=choice[0])
+    else:
+        context = dict(goal=task.goal, apps=apps)
+        if task.previous_app in apps:
+            context["previous_app"] = task.previous_app
+        async with sky_provider.client_for(task.provider) as client:
+            answer = await complete(client, task, ROUTER, context, report["calls"])
+        try:
+            route = Route.model_validate_json(answer)
+        except ValidationError:
+            raise RuntimeError("Не удалось определить окно. Уточните команду") from None
+        if route.app.lower() in apps:
+            report["selected_app"] = route.app.lower()
+        choice = choose(route, available, task.hwnd)
+    await run_window(task, report, worker, chromium, valid, route, choice)
+
+
+async def run_window(task, report, worker, chromium, valid, route, choice, resume=None, targets=None):
+    from .sky_agent import work
+    from .sky_windows import activate
+
     if not valid():
         raise RuntimeError("Задача остановлена")
     if route.action == "browser":
@@ -274,8 +321,10 @@ async def route_window(task, report, worker, chromium, valid, resume=None):
         return
     start = perf_counter()
     window = await worker(activate, choice, valid)
+    mark("window_ready")
     report["steps"].append(dict(action="focus", label=choice[0], ms=elapsed(start), verified=True))
     if route.action == "focus":
+        mark("input")
         report["scene"] = "focus"
         return
     from .vision import Vision
@@ -283,17 +332,43 @@ async def route_window(task, report, worker, chromium, valid, resume=None):
     vision = Vision() if task.engine != "uia" else None
     if vision:
         window.mask_vision = True
+        window.allow_client_render = True
+        vision.stream_fps = task.stream_fps
     try:
         if task.engine == "direct":
             from . import sky_direct
 
-            await sky_direct.run(task, window, report, worker, vision, valid,
-                                 route.targets if not resume else None, resume)
+            if targets is not None:
+                await sky_direct.stream(task, window, report, worker, vision, valid, targets)
+            else:
+                await sky_direct.run(task, window, report, worker, vision, valid,
+                                     route.targets if not resume else None, resume)
         else:
             await work(task, window, report, worker, valid, complete, resume, vision)
     finally:
         if vision:
             await worker(vision.close)
+
+
+def verify_moving_series(report, field, run_id, count):
+    from .win_ui import require
+
+    steps = report["steps"]
+    attempts = field["attempts"]
+    require(field.get("run_id") == run_id and field.get("target_count") == count
+            and field.get("completed") is True and len(attempts) == len(steps) == count,
+            "Серия не завершена или поле изменилось")
+    hits = []
+    for number, (attempt, step) in enumerate(zip(attempts, steps), 1):
+        hit = attempt["button"] == number
+        require(attempt["expected"] == number and step["verified"] is hit,
+                "Стенд и отчёт расходятся")
+        if hit:
+            require(0 <= attempt["distance_px"] <= field["diameter_px"]/2+.05, "Попадание за краем кнопки")
+            hits.append(number)
+    require(hits == field["order"] and field["misses"] == count-len(hits)
+            and field["ok"] is (len(hits) == count), "Неверный счёт серии")
+    report.update(completed=True, verified=field["ok"])
 
 
 async def session(task, report, worker, chromium, origin, valid, resume=None):
@@ -323,7 +398,9 @@ async def session(task, report, worker, chromium, origin, valid, resume=None):
             browser = await launch(chromium, True)
             page = await browser.new_page(no_viewport=True)
         page.set_default_timeout(4000)
-        await page.goto(f"{origin}/desktop/bench?mode={task.scene}")
+        seed = "" if task.seed is None else f"&seed={task.seed}"
+        count = f"&count={task.target_count}" if task.scene == "moving" else ""
+        await page.goto(f"{origin}/desktop/bench?mode={task.scene}{seed}{count}")
         await page.locator("#field[data-result]").wait_for()
         if task.surface == "windows":
             await asyncio.sleep(.25)
@@ -331,37 +408,90 @@ async def session(task, report, worker, chromium, origin, valid, resume=None):
                      and w["title"].startswith("Проверка мыши") and w["app"] in ("chrome.exe", "chromium.exe")]
             require(len(found) == 1, "Не найдено единственное новое окно стенда")
             window = await worker(prepare_window, found[0])
+            window.allow_client_render = True
             await asyncio.sleep(.25)
+        mark("window_ready")
         started = perf_counter()
 
         async def observe():
             return await worker(window_state, window, task)
+
+        async def read_bench():
+            return json.loads(await page.locator("#field").get_attribute("data-result"))
 
         async def execute(step):
             if task.scene == "stream":
                 await page.keyboard.press("r")
             return await worker(window.execute, [step], valid, vision)
 
-        if task.engine == "direct" and task.scene in ("buttons", "canvas"):
+        if task.scene in ("slider", "path"):
+            from .sky_gesture import perform as perform_gesture
+
+            mark("step")
+            report["steps"].append(await worker(perform_gesture, window, vision, task.goal, valid))
+        elif task.engine == "direct" and task.scene in ("buttons", "canvas", "moving"):
             from .sky_pointer import perform
 
             app = window.info["app"].lower() if window else "chromium.exe"
-            plan = await plan_pointer(task, [app], report)
-            require(plan.action == "point" and all(isinstance(t, str) for t in plan.targets),
-                    "Опишите, какие цели нажать")
-            require(plan.app.lower() == app, "Выбрано другое приложение")
-            await perform(plan.targets, window, report, worker, vision, valid, bench_page=page)
+            async with sky_queue.planning(task, [app], report, valid, plan_pointer) as (plan, targets, active):
+                require(plan.action == "point" and all(isinstance(t, str) for t in plan.targets),
+                        "Опишите, какие цели нажать")
+                require(plan.app.lower() == app, "Выбрано другое приложение")
+                from .sky_direct import perform_target
+
+                moving = task.scene == "moving"
+                run_id = (await read_bench())["run_id"] if moving else None
+
+                async def click_target(item):
+                    require(isinstance(item, str) and active(), "Нет активной команды мыши")
+                    if moving:
+                        require(len(report["steps"]) < task.target_count, "Лишняя команда после последней кнопки")
+                    try:
+                        if task.pointer == "gesture":
+                            mark("step")
+                            report["steps"].append(await worker(perform_target, task, window, vision, item, active))
+                        else:
+                            await perform([item], window, report, worker, vision, active, bench_page=page)
+                    finally:
+                        if moving and active():
+                            report["field"] = await read_bench()
+                    if moving:
+                        require(active(), "Задача остановлена")
+                        field = report["field"]
+                        require(field.get("run_id") == run_id and field.get("target_count") == task.target_count,
+                                "Поле перезапущено или количество кнопок изменилось")
+                        count = len(report["steps"])
+                        require(len(field["attempts"]) == count, "Число нажатий не совпало со стендом")
+                        attempt = field["attempts"][-1]
+                        require(attempt["expected"] == count, "Порядок целей изменился")
+                        report["steps"][-1]["verified"] = attempt["button"] == count
+
+                if targets is None:
+                    for item in plan.targets:
+                        await click_target(item)
+                else:
+                    async for item in targets:
+                        await click_target(item)
         else:
             await drive(task, report, observe, execute, valid)
         if page:
-            field = json.loads(await page.locator("#field").get_attribute("data-result"))
+            field = await read_bench()
             report["field"] = field
-            require(field["ok"] is True and field["misses"] == 0, "Стенд не подтвердил результат")
+            if task.scene == "moving":
+                verify_moving_series(report, field, run_id, task.target_count)
+            else:
+                require(field["ok"] is True and field["misses"] == 0, "Стенд не подтвердил результат")
             if task.engine == "direct":
-                require(len(field["order"]) == len(report["steps"]), "Число кликов не совпало с результатом")
-                for step in report["steps"]:
-                    step["verified"] = True
+                if task.scene != "moving" and "order" in field:
+                    require(len(field["order"]) == len(report["steps"]), "Число кликов не совпало с результатом")
+                if task.pointer == "gesture":
+                    require(all(s["presses"] == 1 and not s["right_presses"] and not s["scroll_ticks"]
+                                for s in report["steps"]), "Стенд зарегистрировал лишний ввод")
+                if task.scene != "moving":
+                    for step in report["steps"]:
+                        step["verified"] = True
                 report.pop("input_sent", None)
+            mark("effect")
         report["execution_ms"] = elapsed(started)
     finally:
         await worker(vision.close)
@@ -375,8 +505,11 @@ async def run(task, worker, chromium, origin, disconnected, resume=None):
     from .win_ui import stopped, user
 
     started = perf_counter()
-    report = dict(ok=False, model=task.model, provider=task.provider, scene=task.scene, mode=task.mode,
+    timeline = sky_metrics.Timeline(getattr(resume, "timeline", None))
+    report = dict(ok=False, pointer=task.pointer, planning=task.planning, model=task.model, provider=task.provider, scene=task.scene, mode=task.mode,
                   engine="dexter" if task.scene == "stream" else task.engine, calls=[], steps=[])
+    if task.scene == "moving":
+        report["target_count"] = task.target_count
     stopped.clear()
     cancelled = False
 
@@ -391,7 +524,11 @@ async def run(task, worker, chromium, origin, disconnected, resume=None):
         if not job.done():
             stopped.set()
 
-    job = asyncio.create_task(session(task, report, worker, chromium, origin, valid, resume))
+    token = sky_metrics.current.set(timeline)
+    try:
+        job = asyncio.create_task(session(task, report, worker, chromium, origin, valid, resume))
+    finally:
+        sky_metrics.current.reset(token)
     observer = asyncio.create_task(watch())
     try:
         await asyncio.wait([job, observer], return_when=asyncio.FIRST_COMPLETED)
@@ -400,7 +537,7 @@ async def run(task, worker, chromium, origin, disconnected, resume=None):
         await job
         if not valid():
             raise RuntimeError("Задача остановлена. Проверьте последнее действие")
-        report["ok"] = True
+        report["ok"] = report["field"]["ok"] if report.get("completed") else True
     except asyncio.CancelledError:
         if not stopped.is_set():
             raise
@@ -418,8 +555,21 @@ async def run(task, worker, chromium, origin, disconnected, resume=None):
             stopped.set()
             job.cancel()
         await asyncio.gather(observer, job, return_exceptions=True)
+    if report.get("error"):
+        report.pop("completed", None)
+    if not report["ok"] and not report.get("completed") and not report.get("clarify") and ("input" in timeline.first or "input_started" in timeline.first):
+        report.update(input_sent=True, verified=False, input_status="unknown")
+    if stopped.is_set():
+        from .sky_agent import pending
+        for key in ("reply_to", "review"):
+            value = report.pop(key, None)
+            if value:
+                pending.pop(value if key == "reply_to" else value["token"], None)
+        report.pop("clarify", None)
+        report["error_code"] = "stopped"
     report["total_ms"] = elapsed(started)
     report["llm_ms"] = round(sum(call["ms"] for call in report["calls"]), 1)
     tokens = [call["tokens"] for call in report["calls"]]
     report["tokens"] = sum(tokens) if tokens and all(isinstance(n, int) for n in tokens) else None
+    timeline.finish(report)
     return report

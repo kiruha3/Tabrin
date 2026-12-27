@@ -5,11 +5,12 @@ import secrets
 from time import perf_counter
 from typing import Literal
 
-import httpx
+from . import sky_metrics, sky_provider
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from . import sky_controls as ui
 from .quick import elapsed
+from .sky_results import ContextChanged, ResultsTimeout, wait_for_results
 from .win_ui import require, title
 
 
@@ -89,6 +90,7 @@ class Pending:
     expires: float
     answers: list
     continuation: object = None
+    timeline: object = None
 
 
 pending = {}
@@ -110,7 +112,7 @@ def pause(task, window, item, action, history, report, source, caption, answers,
     choice = window.info["app"].lower(), window.hwnd, window.pid
     ttl = 600 if action.action == "ask" else 120
     pending[token] = Pending(task, choice, caption, item, action, list(history), source, perf_counter()+ttl,
-                             answers[-2:], continuation)
+                             answers[-2:], continuation, sky_metrics.current.get())
     asyncio.get_running_loop().call_later(ttl, pending.pop, token, None)
     if action.action == "ask":
         report.update(clarify=True, reply_to=token, selected_app=choice[0])
@@ -164,6 +166,7 @@ async def work(task, window, report, worker, valid, complete, resume=None, visio
         started = perf_counter()
         require(len(history) < 12, "Достигнут лимит действий")
         require(current_context() == caption, "Заголовок окна изменился. Действие отменено")
+        sky_metrics.mark("step")
         metrics = await worker(ui.execute, window, valid, source, step, item, vision, caption)
         verified = await worker(source.after, window, step, item, valid)
         label = item.public if item else str(step.pixels)
@@ -187,7 +190,7 @@ async def work(task, window, report, worker, valid, complete, resume=None, visio
         prompt += ('\nДля click и fill добавь target — короткое описание цели для наведения мыши на английском, '
                    'сохрани точную надпись интерфейса в кавычках. Не указывай координаты.')
     waits = 0
-    async with httpx.AsyncClient(timeout=22, trust_env=False) as client:
+    async with sky_provider.client_for(task.provider) as client:
         for _ in range(15):
             require(valid(), "Задача остановлена")
             caption = current_context()
@@ -203,6 +206,7 @@ async def work(task, window, report, worker, valid, complete, resume=None, visio
                 context["answers"] = answers
             response = await complete(client, task, prompt, context, report["calls"])
             steps = parse(response, entries, limit)
+            sky_metrics.mark("first_step")
             for index, (step, item) in enumerate(steps):
                 require(valid(), "Задача остановлена")
                 if step.action == "done":
@@ -214,12 +218,17 @@ async def work(task, window, report, worker, valid, complete, resume=None, visio
                     pause(task, window, None, step, history, report, source, caption, answers)
                 if step.action == "wait":
                     waits += 1
-                    for _ in range(12):
-                        await asyncio.sleep(.1)
-                        require(valid(), "Задача остановлена")
-                        if await worker(ui.observe, window, valid, source) != entries or current_context() != caption:
-                            break
-                    else:
+                    async def observe():
+                        return await worker(ui.observe, window, valid, source)
+
+                    try:
+                        await wait_for_results(
+                            observe, valid=valid, context=current_context, expected_context=caption,
+                            ready=lambda fresh: fresh != entries, timeout=1.2,
+                        )
+                    except ContextChanged:
+                        changed = True
+                    except ResultsTimeout:
                         pause(task, window, None, Action(action="ask", text="Экран не изменился. Уточните цель."),
                               history, report, source, caption, answers)
                     break

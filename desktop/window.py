@@ -54,6 +54,9 @@ UI_FIELDS = (30001, 30003, 30005, 30010, 30011, 30019, 30022)
 UIA_E_ELEMENTNOTAVAILABLE = c.c_int32(0x80040201).value
 GW_HWNDPREV = 3
 DWMWA_CLOAKED = 14
+WS_EX_TOOLWINDOW = 0x80
+WS_EX_NOACTIVATE = 0x08000000
+WS_EX_NOREDIRECTIONBITMAP = 0x00200000
 
 
 def overlaps(first, second):
@@ -62,7 +65,8 @@ def overlaps(first, second):
     return a < right and b < bottom and x < c and y < d
 
 
-def check_uncovered(hwnd, box):
+def check_uncovered(hwnd, box, *, allow_client_render=False):
+    render_client_only = False
     seen = {hwnd}
     current = hwnd
     while True:
@@ -75,10 +79,23 @@ def check_uncovered(hwnd, box):
         seen.add(current)
         if not user.IsWindowVisible(current) or user.IsIconic(current):
             continue
-        if overlaps(frame_rect(current), box):
+        rect = frame_rect(current)
+        if overlaps(rect, box):
             cloaked = w.DWORD()
             status = dwm.DwmGetWindowAttribute(current, DWMWA_CLOAKED, c.byref(cloaked), c.sizeof(cloaked))
-            require(status == 0 and cloaked.value, "Окно перекрыто")
+            require(status == 0, "Не удалось проверить видимость окна")
+            if cloaked.value:
+                continue
+            flags = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE
+            covers = rect[0] <= box[0] and rect[1] <= box[1] and rect[2] >= box[2] and rect[3] >= box[3]
+            style = user.GetWindowLongW(current, -20)
+            require(allow_client_render and style & flags == flags, "Окно перекрыто")
+            if not covers:
+                require(style & WS_EX_NOREDIRECTIONBITMAP, "Окно перекрыто")
+                x = (max(rect[0], box[0]) + min(rect[2], box[2])) // 2
+                y = (max(rect[1], box[1]) + min(rect[3], box[3])) // 2
+                require(user.GetAncestor(user.WindowFromPoint(w.POINT(x, y)), 2) == hwnd, "Окно перекрыто")
+            render_client_only = True
     left, top, right, bottom = box
     if has_custom_shape(hwnd):
         points = ((x, y) for x in range(left + 2, right, 48) for y in range(top + 2, bottom, 48))
@@ -90,6 +107,7 @@ def check_uncovered(hwnd, box):
         )
     for x, y in points:
         require(user.GetAncestor(user.WindowFromPoint(w.POINT(x, y)), 2) == hwnd, "Окно перекрыто")
+    return render_client_only
 
 
 def capture_rect(box, area):
@@ -273,6 +291,8 @@ class Window(DesktopTarget):
             if key in selector:
                 condition = automation.CreatePropertyCondition(prop, selector[key])
                 break
+        if selector == {"role": "document"}:
+            condition = automation.CreatePropertyCondition(30003, 50030)
         matches = self.root.FindAllBuildCache(uia.TreeScope_Descendants, condition, self.cache)
         found = []
         for i in range(matches.Length):
@@ -443,17 +463,23 @@ class Window(DesktopTarget):
         def check():
             self.verify()
             require(self.client_box() == box, "Изменились границы окна")
-            check_uncovered(self.hwnd, rect)
+            allow = getattr(self, "allow_client_render", False) and not screenshot and area is None and not self.monitor
+            return check_uncovered(self.hwnd, rect, allow_client_render=allow) is True
 
         regions = self.protected_regions(box)
         mask = self.mask_screenshots if screenshot else self.mask_vision
         require(not regions or mask, "Для этой функции снимки с защищённым полем запрещены")
-        check()
-        with mss.MSS() as s:
-            raw = s.grab(rect)
-        check()
+        if check():
+            from .window_render import render_client
+
+            image = render_client(self.hwnd, rect[2] - rect[0], rect[3] - rect[1])
+            check()
+        else:
+            with mss.MSS() as s:
+                raw = s.grab(rect)
+            require(not check(), "Во время захвата появился слой поверх окна")
+            image = Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
         require(regions == self.protected_regions(box), "Защищённое поле изменилось во время снимка")
-        image = Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
         return box, redact(image, rect, regions)
 
     def screenshot(self):

@@ -34,6 +34,30 @@ class ModelTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(RuntimeError, "^Провайдер вернул HTTP 307$"):
                 await sky.request(client, "ollama", "/models")
 
+    def test_random_moving_targets_are_independent_of_static_seeds(self):
+        default = sky.Task(scene="moving", goal="Нажми по порядку", seed=101)
+        self.assertEqual((default.target_count, default.seed, default.engine), (8, None, "direct"))
+        for size in (4, 6, 8, 12):
+            task = sky.Task(scene="moving", goal="По порядку", surface="browser", target_count=size)
+            self.assertEqual(task.target_count, size)
+        for scene, size in (("canvas", 8), ("buttons", 4), ("moving", 0), ("moving", 13)):
+            with self.assertRaises(ValidationError):
+                sky.Task(scene=scene, goal="По порядку", target_count=size)
+        self.assertEqual(sky.Task(scene="canvas", goal="По порядку", seed=101).seed, 101)
+
+    def test_completed_series_can_have_misses_but_cannot_claim_a_win(self):
+        attempts = [dict(expected=i, button=i if i%2 == 0 else None, distance_px=28 if i%2 == 0 else 41)
+                    for i in range(1, 9)]
+        report = dict(steps=[dict(verified=a["button"] is not None) for a in attempts])
+        field = dict(attempts=attempts, order=[2, 4, 6, 8], misses=4, completed=True, ok=False,
+                     run_id="session", target_count=8, diameter_px=56)
+        sky.verify_moving_series(report, field, "session", 8)
+        self.assertTrue(report["completed"])
+        self.assertFalse(report["verified"])
+        for invalid in (dict(ok=True), dict(attempts=attempts[:-1]), dict(order=[1, 2, 3, 4]), dict(run_id="new")):
+            with self.assertRaises(RuntimeError):
+                sky.verify_moving_series(report, dict(field, **invalid), "session", 8)
+
     def test_scope_and_plan(self):
         for options in [dict(scene="window"), dict(hwnd=7), dict(provider="unknown"),
                         dict(scene="window", hwnd=7, engine="bad"), dict(model="a\nb"), dict(key="raw")]:
@@ -296,6 +320,20 @@ class AutoTests(unittest.IsolatedAsyncioTestCase):
             await agent.work(self.task, self.window, self.report, self.worker, self.valid,
                              AsyncMock(return_value='{"steps":[{"action":"done"}]}'))
 
+    def test_chat_title_alone_cannot_disambiguate_two_results(self):
+        from dataclasses import replace
+        from . import sky_telegram as tg
+
+        source = tg.Telegram()
+        first = self.entry("Макет Альфа", "option")
+        second = replace(first, runtime=(2,))
+        with patch.object(tg, "chat_title", return_value="Макет Альфа"), self.assertRaises(RuntimeError):
+            source.verify_choice(self.window, second, [second])
+        with patch.object(tg, "chat_title", return_value="Другой"):
+            with self.assertRaises(RuntimeError):
+                source.verify_choice(self.window, second, [first, second])
+            source.verify_choice(self.window, second, [second])
+
     def test_no_unrelated_composer_or_existing_draft(self):
         from . import sky_telegram as tg
 
@@ -328,7 +366,10 @@ class AutoTests(unittest.IsolatedAsyncioTestCase):
             ):
                 await sky.route_window(task, report, self.worker, None, self.valid)
             plan.assert_awaited_once()
-            self.assertEqual(plan.call_args.args[3], dict(goal=task.goal, apps=["sample.exe"]))
+            expected = dict(goal=task.goal, apps=["sample.exe"])
+            if pinned:
+                expected.update(selected_app="sample.exe", selection="Пользователь уже выбрал окно для этой команды.")
+            self.assertEqual(plan.call_args.args[3], expected)
             self.assertEqual([call.args[2] for call in point.call_args_list], targets)
             self.assertFalse(report["verified"])
             self.assertTrue(self.window.mask_vision)
@@ -421,6 +462,8 @@ class AutoTests(unittest.IsolatedAsyncioTestCase):
         vision.predict.return_value = (12, 21)
         vision.dexter.timing = {"prediction_ms": 5}
         with (patch.object(pointer, "cursor", return_value=(8, 8)) as mouse,
+              patch.object(pointer.user, "GetAncestor", return_value=7),
+              patch.object(pointer, "target_at_point", return_value=None),
               patch.object(pointer, "title", return_value="Demo"),
               patch("desktop.vision.cursor", return_value=(8, 8)),
               patch.object(pointer, "NativeInput") as native):
