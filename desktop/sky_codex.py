@@ -153,8 +153,8 @@ async def _probe():
     exe = Path(found).resolve(strict=True)
     if exe.name.lower() != "codex.exe" or not exe.is_file() or exe.drive.startswith("\\"):
         return "Недопустимый путь к codex.exe"
-    temp = ROOT / ".tmp/skydrive-brain"
-    base = ROOT / ".tmp/skydrive-brain-home"
+    temp = ROOT / ".tmp/skydrive-coordination/brain-providers"
+    base = ROOT / ".tmp/skydrive-coordination/brain-providers-home"
     if ROOT.drive.upper() != "E:" or temp.resolve() != temp or base.resolve() != base:
         return "Недоступен отдельный каталог на E:"
     temp.mkdir(parents=True, exist_ok=True)

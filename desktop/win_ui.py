@@ -34,6 +34,9 @@ uia = GetModule("UIAutomationCore.dll")
 automation = CreateObject(uia.CUIAutomation, interface=uia.IUIAutomation)
 stopped = Event()
 GWL_EXSTYLE = -20
+WS_EX_TOOLWINDOW = 0x80
+WS_EX_NOACTIVATE = 0x08000000
+OBJID_CLIENT = -4
 WS_EX_LAYERED = 0x80000
 WS_EX_TRANSPARENT = 0x20
 
@@ -54,7 +57,9 @@ def watch_escape(done):
 
 
 def guard():
-    require(not stopped.is_set() and not user.GetAsyncKeyState(0x1B) & 0x8000, "Остановлено по Esc")
+    if user.GetAsyncKeyState(0x1B) & 0x8000:
+        stopped.set()
+    require(not stopped.is_set(), "Остановлено по Esc")
 
 
 def wait_for(check, reason, seconds=6):
@@ -64,6 +69,9 @@ def wait_for(check, reason, seconds=6):
         try:
             result = check()
             if result:
+                guard()
+                if monotonic() >= deadline:
+                    break
                 return result
         except COMError:
             pass
@@ -137,13 +145,65 @@ def bounds(element):
     return r.left, r.top, r.right, r.bottom
 
 
-def at_point(x, y, runtime):
-    element = automation.ElementFromPoint(uia.tagPOINT(x, y))
+def accessible_hit(hwnd, x, y):
+    accessible = c.POINTER(uia.IAccessible)()
+    c.oledll.oleacc.AccessibleObjectFromWindow(
+        w.HWND(hwnd), w.DWORD(OBJID_CLIENT), c.byref(uia.IAccessible._iid_), c.byref(accessible)
+    )
+    for _ in range(16):
+        require(bool(accessible), "Нет доступного объекта окна")
+        hit = accessible.accHitTest(x, y)
+        if type(hit) is int and hit >= 0:
+            return automation.ElementFromIAccessible(accessible, hit)
+        require(hasattr(hit, "QueryInterface"), "Не удалось уточнить цель в окне")
+        accessible = hit.QueryInterface(uia.IAccessible)
+    raise RuntimeError("Не удалось определить вложенный элемент")
+
+
+def resolve_overlay(element, hwnd, x, y):
+    if not element or element.CurrentIsPassword:
+        return element
+    layer = element.CurrentNativeWindowHandle
+    if not isinstance(layer, int) or not layer or layer == hwnd:
+        return element
+    flags = WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_LAYERED
+    if user.GetWindowLongW(layer, GWL_EXSTYLE) & flags != flags:
+        return element
+    require(foreground() == hwnd, "Выбранное окно потеряло фокус")
+    under = user.WindowFromPoint(w.POINT(x, y))
+    require(under and user.GetAncestor(under, 2) == hwnd, "Окно перекрыто")
+    try:
+        target = accessible_hit(under, x, y)
+    except (COMError, OSError, ValueError, TypeError) as error:
+        raise RuntimeError("Не удалось подтвердить цель под прозрачным слоем") from error
+    require(target and not target.CurrentIsOffscreen and not target.CurrentIsPassword
+            and target.CurrentControlType != 50032,
+            "Недоступная цель в выбранном окне")
+    left, top, right, bottom = bounds(target)
+    require(left <= x < right and top <= y < bottom, "Цель вне точки ввода")
+    require(foreground() == hwnd and user.WindowFromPoint(w.POINT(x, y)) == under
+            and user.GetAncestor(under, 2) == hwnd, "Цель ввода изменилась")
+    return target
+
+
+def at_point(x, y, runtime, hwnd):
+    original = automation.ElementFromPoint(uia.tagPOINT(x, y))
+    element = resolve_overlay(original, hwnd, x, y)
+    if element is not original:
+        return bool(element and tuple(element.GetRuntimeId()) == runtime)
     for _ in range(7):
         if not element or element.CurrentIsPassword:
             break
         if tuple(element.GetRuntimeId()) == runtime:
             return True
+        if element.CurrentControlType not in (50006, 50020, 50025, 50026, 50033):
+            return False
+        if any(element.GetCurrentPropertyValue(pattern) for pattern in (
+            uia.UIA_IsInvokePatternAvailablePropertyId, uia.UIA_IsTogglePatternAvailablePropertyId,
+            uia.UIA_IsSelectionItemPatternAvailablePropertyId, uia.UIA_IsExpandCollapsePatternAvailablePropertyId,
+            uia.UIA_IsRangeValuePatternAvailablePropertyId, uia.UIA_IsValuePatternAvailablePropertyId,
+        )):
+            return False
         element = automation.RawViewWalker.GetParentElement(element)
     return False
 
@@ -187,7 +247,7 @@ class Control:
         )
         under = user.WindowFromPoint(w.POINT(x, y))
         require(under and user.GetAncestor(under, 2) == self.hwnd, "Окно перекрыто")
-        require(at_point(x, y, self.runtime), "Windows нашла другую цель под указателем")
+        require(at_point(x, y, self.runtime, self.hwnd), "Windows нашла другую цель под указателем")
 
 
 def start_button():

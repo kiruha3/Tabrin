@@ -23,8 +23,8 @@ def process(*replies, code=0, output=b""):
 
 class CodexProbeTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
-        self.home = codex.ROOT / ".tmp/skydrive-brain-home/synthetic"
-        self.temp = codex.ROOT / ".tmp/skydrive-brain"
+        self.home = codex.ROOT / ".tmp/skydrive-coordination/brain-providers-home/synthetic"
+        self.temp = codex.ROOT / ".tmp/skydrive-coordination/brain-providers"
         self.exe = self.home / "codex.exe"
         self.spawn = self.enterContext(patch.object(asyncio, "create_subprocess_exec", new_callable=AsyncMock))
 
@@ -38,6 +38,35 @@ class CodexProbeTests(unittest.IsolatedAsyncioTestCase):
         sent = [json.loads(call.args[0]) for call in proc.stdin.write.call_args_list]
         self.assertEqual([msg["method"] for msg in sent], ["initialize", "initialized", "account/read"])
         self.assertEqual(sent[-1], dict(id=2, method="account/read", params=dict(refreshToken=False)))
+
+    @unittest.skipUnless(os.name == "nt" and codex.ROOT.drive.upper() == "E:", "Windows on E:")
+    async def test_missing_login_does_not_fall_back_to_paid_api(self):
+        app = process(dict(id=1, result=dict(codexHome=str(self.home))), dict(id=2, result=dict(account=None)))
+        self.spawn.side_effect = [process(), process(output=b"--stdio --forced-login-method chatgpt --log-dir"), app]
+        keys = dict.fromkeys(("DREAM_API_KEY", "DREAMAGENT_API_KEY", "OPENAI_API_KEY"), "synthetic-secret")
+        with (
+            patch.dict(os.environ, keys),
+            patch.object(codex.shutil, "which", return_value=str(self.exe)),
+            patch.object(Path, "resolve", autospec=True, side_effect=lambda path, **kwargs: path),
+            patch.object(Path, "is_file", return_value=True),
+            patch.object(Path, "mkdir"),
+            patch.object(codex.tempfile, "TemporaryDirectory") as directory,
+            patch("httpx.AsyncClient.send", side_effect=AssertionError("unexpected async API call")) as send_async,
+            patch("httpx.Client.send", side_effect=AssertionError("unexpected API call")) as send,
+            patch("socket.socket.connect", side_effect=AssertionError("unexpected connection")) as connect
+        ):
+            directory.return_value.__enter__.return_value = str(self.home)
+            report = await codex.probe()
+        self.assertEqual(report, dict(available=False, reason=codex.NO_LOGIN))
+        self.assertEqual(self.spawn.await_count, 3)
+        for call in self.spawn.await_args_list:
+            self.assertTrue(keys.keys().isdisjoint(call.kwargs["env"]))
+            self.assertNotIn("synthetic-secret", str(call))
+        methods = [json.loads(call.args[0])["method"] for call in app.stdin.write.call_args_list]
+        self.assertEqual(methods, ["initialize", "initialized", "account/read"])
+        send_async.assert_not_called()
+        send.assert_not_called()
+        connect.assert_not_called()
 
     async def test_wrong_home_stops_before_reading_status(self):
         proc = process(dict(id=1, result=dict(codexHome=str(self.home.parent))))
@@ -53,6 +82,23 @@ class CodexProbeTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(report["available"])
             self.assertNotIn("private", str(report))
             self.assertNotEqual(report["reason"], codex.NO_LOGIN)
+
+    async def test_expired_session_and_subscription_limit_fail_closed(self):
+        for failure in ("session expired", "subscription usage limit reached"):
+            proc = process(
+                dict(id=1, result=dict(codexHome=str(self.home))),
+                dict(id=2, error=dict(code=-32000, message=failure, data=dict(detail="private")))
+            )
+            self.spawn.side_effect = [process(), process(output=b"--stdio --forced-login-method chatgpt --log-dir"), proc]
+
+            async def isolated():
+                return await codex._check(self.exe, self.home, self.temp)
+
+            with patch.object(codex, "_probe", side_effect=isolated), patch.object(Path, "mkdir"):
+                self.assertEqual(await codex.probe(), dict(available=False, reason=codex.FAILED))
+            sent = [json.loads(call.args[0])["method"] for call in proc.stdin.write.call_args_list]
+            self.assertEqual(sent, ["initialize", "initialized", "account/read"])
+            proc.stdin.wait_closed.assert_awaited_once()
 
     async def test_malformed_rpc_exit_and_errors_are_redacted(self):
         for reply in (
@@ -166,9 +212,9 @@ class CodexProbeTests(unittest.IsolatedAsyncioTestCase):
 @unittest.skipUnless(os.name == "nt" and codex.ROOT.drive.upper() == "E:", "Windows on E:")
 class WindowsPipeTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
-        self.temp = codex.ROOT / ".tmp/skydrive-brain"
+        self.temp = codex.ROOT / ".tmp/skydrive-coordination/brain-providers"
         self.temp.mkdir(parents=True, exist_ok=True)
-        self.env = codex._environment(codex.ROOT / ".tmp/skydrive-brain-home", self.temp)
+        self.env = codex._environment(codex.ROOT / ".tmp/skydrive-coordination/brain-providers-home", self.temp)
 
     def child(self, code):
         command = [sys.executable, "-I", "-B", "-S", "-c", code]

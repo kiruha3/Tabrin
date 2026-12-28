@@ -66,7 +66,7 @@ class _WindowsUIA:
         self.user.GetAncestor.argtypes = [w.HWND, w.UINT]
         self.user.GetAncestor.restype = w.HWND
         self.user.GetForegroundWindow.restype = w.HWND
-        for function in (self.user.IsWindowVisible, self.user.IsIconic, self.user.IsWindowEnabled):
+        for function in (self.user.IsWindow, self.user.IsWindowVisible, self.user.IsIconic, self.user.IsWindowEnabled):
             function.argtypes = [w.HWND]
         self.user.GetWindowTextW.argtypes = [w.HWND, w.LPWSTR, c.c_int]
         self.user.GetClassNameW.argtypes = [w.HWND, w.LPWSTR, c.c_int]
@@ -90,8 +90,12 @@ class _WindowsUIA:
 
     def window(self, hwnd):
         user = self.user
-        if not user.IsWindowVisible(hwnd) or user.GetAncestor(hwnd, 2) != hwnd:
-            raise BackgroundBlocked("Привязанное окно закрыто, скрыто или больше не является отдельным окном")
+        if not user.IsWindow(hwnd):
+            raise BackgroundBlocked("Привязанное окно закрыто")
+        if not user.IsWindowVisible(hwnd):
+            raise BackgroundBlocked("Привязанное окно скрыто")
+        if user.GetAncestor(hwnd, 2) != hwnd:
+            raise BackgroundBlocked("Привязанное окно больше не является отдельным окном")
         if user.IsIconic(hwnd):
             raise BackgroundBlocked("Привязанное окно свёрнуто")
         if not user.IsWindowEnabled(hwnd):
@@ -119,7 +123,11 @@ class _WindowsUIA:
         element = self.automation.GetFocusedElement()
         if not hwnd or not element:
             raise BackgroundBlocked("Не удалось проверить текущее состояние фокуса")
-        return hwnd, element.CurrentProcessId, tuple(element.GetRuntimeId())
+        pid = element.CurrentProcessId
+        runtime = tuple(element.GetRuntimeId() or ())
+        if not pid or not runtime or self.user.GetForegroundWindow() != hwnd:
+            raise BackgroundBlocked("Не удалось подтвердить стабильный фокус")
+        return hwnd, pid, runtime
 
     def elements(self, root, target):
         condition = self.automation.CreatePropertyCondition(self.uia.UIA_ControlTypePropertyId, target.control_type)
@@ -268,13 +276,13 @@ class _BackgroundWindow:
             root = self.root()
             if operation == "fill" and self.api.window_class(self.hwnd) == "Chrome_WidgetWin_1":
                 raise BackgroundUnsupported("Фоновое заполнение Chromium недоступно: UIA SetValue может перевести фокус")
+            focus = self.api.focus()
             element = self._resolve(root, target, before=True)
             pattern_name, control_types = OPERATIONS[operation]
             if target.control_type not in {getattr(self.api.uia, f"UIA_{name}ControlTypeId") for name in control_types}:
                 raise BackgroundUnsupported(f"Тип элемента не поддерживается для UIA {pattern_name}")
             pattern = self.api.pattern(element, pattern_name)
             read, write, before, expected = self._read_and_write(operation, pattern, text, effect)
-            focus = self.api.focus()
             self.root()
             self._check_element(element, target, before=True)
             if operation == "fill" and pattern.CurrentIsReadOnly:

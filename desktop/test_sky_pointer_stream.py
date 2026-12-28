@@ -93,6 +93,22 @@ class PointerStreamTests(unittest.TestCase):
         step = sky_pointer.InputStep(action="fill", target="the text field", text="sample")
         return sky_pointer.fill(self.window, self.engine, step, self.valid)
 
+    def test_revoke_during_scene_check_cancels_static_and_stream_click(self):
+        from .sky_frame_access import FrameAccess, bind
+
+        for fps in (0, 12):
+            self.engine.stream_fps = fps
+            self.engine.dexter.locate.side_effect = lambda image, *a, **k: (POSITION, image) if fps else POSITION
+            access = FrameAccess(None, self.valid)
+            with (
+                self.subTest(fps=fps),
+                patch.object(sky_pointer, "window_frames", return_value=bind(access, 0)),
+                patch.object(sky_pointer, "verify_scene", side_effect=lambda *a: access.revoked.set()),
+                self.assertRaises(RuntimeError),
+            ):
+                self.point()
+        self.click.assert_not_called()
+
     def test_intercepted_point_with_valid_uia_tree_cancels_native_click(self):
         self.user.GetAncestor.return_value = 10
         with self.assertRaisesRegex(RuntimeError, "перекрывает"):
@@ -264,7 +280,7 @@ class PointerStreamTests(unittest.TestCase):
         self.assertFalse(row["stream_reaimed"])
         self.assertFalse(row["verified"])
         self.assertEqual([event["event"] for event in self.timeline.events],
-                         ["start", "frame", "prediction", "frame", "frame", "prediction_end", "input"])
+                         ["start", "capture", "prediction", "capture", "capture", "prediction_end", "input"])
 
     @unittest.skipUnless(importlib.util.find_spec("vla_client"), "Dexter SDK")
     def test_dexter_session_observes_new_frame_before_virtual_press(self):
@@ -317,6 +333,7 @@ class PointerStreamTests(unittest.TestCase):
     def test_single_reaim_before_input(self):
         self.window.capture.side_effect = [(BOX, scene(color)) for color in ("red", "blue", "blue", "blue")]
         self.assertTrue(self.point()["stream_reaimed"])
+        self.assertEqual(self.timeline.dexter, 2)
         self.assertEqual(self.engine.dexter.locate.call_count, 2)
         self.assertEqual(self.sent, [(-265, 60)])
 
@@ -385,10 +402,11 @@ class BrowserCancellationTests(unittest.IsolatedAsyncioTestCase):
         data = BytesIO()
         scene("green").save(data, "JPEG")
         page = Mock()
+        page.is_closed.return_value = False
         page.screenshot = AsyncMock(return_value=data.getvalue())
         page.mouse.click = AsyncMock(side_effect=CancelledError)
         worker = AsyncMock(return_value=POSITION)
         with self.assertRaises(CancelledError):
             await sky_pointer.browser_click(page, worker, Mock(), "button", lambda: True)
         page.mouse.click.assert_awaited_once_with(*POSITION)
-        self.assertEqual([event["event"] for event in timeline.events], ["start", "frame", "input_started"])
+        self.assertEqual([event["event"] for event in timeline.events], ["start", "capture", "input_started"])

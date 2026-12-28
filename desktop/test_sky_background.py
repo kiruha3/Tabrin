@@ -1,6 +1,9 @@
+import ctypes as c
+from ctypes import wintypes as w
 from contextlib import contextmanager
 from types import SimpleNamespace
 import unittest
+from unittest.mock import Mock
 
 from .sky_background import BackgroundBlocked, BackgroundUnsupported, Target, _WindowsUIA, open_background
 
@@ -222,6 +225,23 @@ class BackgroundTests(unittest.TestCase):
             self.assertEqual(window.perform("fill", target, text="Synthetic text").status, "blocked")
         self.assertEqual(self.api.writer.calls, [])
 
+    def test_focus_change_while_reading_pattern_is_detected_before_write(self):
+        target = Target.from_element(self.api.element, review=False)
+        pattern = self.api.pattern
+
+        def change_focus(element, name):
+            self.api.focus_state = (21, 31, (42, 7))
+            return pattern(element, name)
+
+        with self.bound() as window:
+            self.api.pattern = change_focus
+            result = window.perform("fill", target, text="Synthetic text")
+
+        self.assertEqual(result.status, "blocked")
+        self.assertIn("Фокус", result.reason)
+        self.assertFalse(result.input_sent)
+        self.assertEqual(self.api.writer.calls, [])
+
     def test_element_must_remain_a_unique_descendant_in_the_bound_window(self):
         target = Target.from_element(self.api.element, review=False)
         with self.bound() as window:
@@ -296,6 +316,204 @@ class BackgroundTests(unittest.TestCase):
         self.assertEqual(self.api.writer.calls, [])
 
 
+class FixtureDesktop:
+    def __init__(self):
+        self.windows = {}
+        self.birth = {}
+        self.foreground = 10
+        self.cursor = (317, 208)
+        api = _WindowsUIA.__new__(_WindowsUIA)
+        api.uia = SimpleNamespace(
+            **vars(Automation.uia),
+            UIA_ControlTypePropertyId=30003,
+            UIA_AutomationIdPropertyId=30011,
+            TreeScope_Descendants=4,
+            UIA_ValuePatternId=10002,
+            UIA_ExpandCollapsePatternId=10005,
+            IUIAutomationValuePattern="Value",
+            IUIAutomationExpandCollapsePattern="ExpandCollapse",
+        )
+        api.user = Mock(spec_set=[
+            "IsWindow", "IsWindowVisible", "GetAncestor", "IsIconic", "IsWindowEnabled",
+            "GetWindowThreadProcessId", "GetWindowTextW", "GetClassNameW", "GetForegroundWindow",
+        ])
+        api.user.IsWindow.side_effect = lambda hwnd: self.windows[hwnd].open
+        api.user.IsWindowVisible.side_effect = lambda hwnd: self.windows[hwnd].visible
+        api.user.GetAncestor.side_effect = lambda hwnd, kind: hwnd
+        api.user.IsIconic.side_effect = lambda hwnd: self.windows[hwnd].iconic
+        api.user.IsWindowEnabled.side_effect = lambda hwnd: self.windows[hwnd].enabled
+        api.user.GetWindowThreadProcessId.side_effect = self.window_thread
+        api.user.GetWindowTextW.side_effect = self.read_title
+        api.user.GetClassNameW.side_effect = self.read_class
+        api.user.GetForegroundWindow.side_effect = lambda: self.foreground
+        api.kernel = Mock(spec_set=["OpenProcess", "GetProcessTimes", "CloseHandle"])
+        api.kernel.OpenProcess.side_effect = lambda access, inherit, pid: pid
+        api.kernel.GetProcessTimes.side_effect = self.process_times
+        api.automation = Mock(spec_set=[
+            "ElementFromHandle", "GetFocusedElement", "CreatePropertyCondition", "CreateAndCondition",
+        ])
+        api.automation.ElementFromHandle.side_effect = lambda hwnd: self.windows[hwnd].root
+        api.automation.GetFocusedElement.side_effect = lambda: self.windows[self.foreground].element
+        api.automation.CreatePropertyCondition.side_effect = self.condition
+        api.automation.CreateAndCondition.side_effect = lambda first, second: lambda element: first(element) and second(element)
+        self.api = api
+
+    @staticmethod
+    def condition(prop, value):
+        name = {30003: "CurrentControlType", 30011: "CurrentAutomationId"}[prop]
+        return lambda element: getattr(element, name) == value
+
+    def window_thread(self, hwnd, pid):
+        c.cast(pid, c.POINTER(w.DWORD)).contents.value = self.windows[hwnd].pid
+        return hwnd + 100
+
+    def read_title(self, hwnd, buffer, length):
+        buffer.value = self.windows[hwnd].title
+        return len(buffer.value)
+
+    def read_class(self, hwnd, buffer, length):
+        buffer.value = self.windows[hwnd].native_class
+        return len(buffer.value)
+
+    def process_times(self, handle, created, exited, kernel, user):
+        c.cast(created, c.POINTER(w.FILETIME)).contents.dwLowDateTime = self.birth[handle]
+        return True
+
+    def add_window(self, hwnd, pid, title, *, native_class, control_type, pattern_id, name):
+        self.birth.setdefault(pid, pid * 10)
+        element = Element(control_type, name)
+        element.CurrentProcessId = pid
+        element.CurrentNativeWindowHandle = hwnd
+        element.runtime = (hwnd, 7)
+        writer = Pattern(element)
+        element.GetCurrentPattern = lambda requested: (
+            SimpleNamespace(QueryInterface=lambda interface: writer) if requested == pattern_id else None
+        )
+        root = SimpleNamespace(CurrentProcessId=pid, view="initial", GetRuntimeId=lambda: (hwnd,))
+
+        def find_descendants(scope, condition):
+            matches = [element] if scope == 4 and condition(element) else []
+            return SimpleNamespace(Length=len(matches), GetElement=matches.__getitem__)
+
+        root.FindAll = Mock(side_effect=find_descendants)
+        fixture = SimpleNamespace(hwnd=hwnd, pid=pid, title=title, native_class=native_class,
+                                  open=True, visible=True, enabled=True, iconic=False,
+                                  root=root, element=element, writer=writer)
+        self.windows[hwnd] = fixture
+        return fixture
+
+    def bind(self, fixture):
+        return open_background(fixture.hwnd, fixture.pid, context=lambda root: root.view,
+                               expected_context="initial", valid=lambda: True, api=self.api)
+
+
+class NativeAdapterTests(unittest.TestCase):
+    def setUp(self):
+        self.desktop = FixtureDesktop()
+        self.foreground = self.desktop.add_window(
+            10, 20, "Лист A", native_class="FixtureForm", control_type=50004, pattern_id=10002, name="Поле A",
+        )
+        self.form = self.desktop.add_window(
+            21, 31, "Форма B", native_class="FixtureForm", control_type=50004, pattern_id=10002, name="Поле B",
+        )
+        self.sibling = self.desktop.add_window(
+            22, 31, "Форма C", native_class="FixtureForm", control_type=50004, pattern_id=10002, name="Поле B",
+        )
+        self.tree = self.desktop.add_window(
+            30, 40, "Каталог D", native_class="FixtureTree", control_type=50024, pattern_id=10005, name="Образцы",
+        )
+
+    def test_two_interfaces_read_bound_controls_while_foreground_receives_its_own_text(self):
+        self.foreground.writer.CurrentValue = "A0"
+        self.sibling.writer.CurrentValue = "C0"
+        before_focus = self.desktop.api.focus()
+        before_cursor = self.desktop.cursor
+
+        def type_in_fixture_a():
+            self.foreground.writer.CurrentValue += " A1"
+
+        for target, operation, options in (
+            (self.form, "fill", dict(text="B1")),
+            (self.tree, "expand", {}),
+            (self.tree, "collapse", {}),
+        ):
+            with self.subTest(interface=target.title, operation=operation), self.desktop.bind(target) as window:
+                target.writer.after_write = type_in_fixture_a
+                control = Target.from_element(target.element, review=False)
+                probe = window.perform(operation, control, dry_run=True, **options)
+                self.assertEqual(probe.status, "available")
+                self.assertFalse(probe.input_sent)
+                result = window.perform(operation, control, **options)
+                self.assertEqual(result.status, "verified", result.reason)
+
+        self.assertEqual(self.form.writer.CurrentValue, "B1")
+        self.assertEqual(self.form.writer.calls, ["fill"])
+        self.assertEqual(self.tree.writer.CurrentExpandCollapseState, 0)
+        self.assertEqual(self.tree.writer.calls, ["expand", "collapse"])
+        self.assertEqual(self.foreground.writer.CurrentValue, "A0 A1 A1 A1")
+        self.assertEqual(self.sibling.writer.CurrentValue, "C0")
+        for untouched in (self.foreground, self.sibling):
+            self.assertEqual(untouched.writer.calls, [])
+            untouched.root.FindAll.assert_not_called()
+        self.assertEqual(self.desktop.api.focus(), before_focus)
+        self.assertEqual(self.desktop.cursor, before_cursor)
+
+    def test_unreliable_read_disabled_hidden_closed_and_reused_windows_block_before_input(self):
+        target = Target.from_element(self.form.element, review=False)
+        with self.desktop.bind(self.form) as window:
+            states = (
+                (self.form.element, "CurrentIsOffscreen", True, "вне отображаемой области"),
+                (self.form, "iconic", True, "свёрнуто"),
+                (self.form, "visible", False, "скрыто"),
+                (self.form, "enabled", False, "модальное окно"),
+                (self.form, "open", False, "закрыто"),
+                (self.form.root, "GetRuntimeId", lambda: (21, 99), "Изменился экземпляр"),
+            )
+            for fixture, attribute, value, reason in states:
+                with self.subTest(attribute=attribute):
+                    original = getattr(fixture, attribute)
+                    setattr(fixture, attribute, value)
+                    try:
+                        result = window.perform("fill", target, text="B1")
+                        self.assertEqual(result.status, "blocked")
+                        self.assertIn(reason, result.reason)
+                        self.assertFalse(result.input_sent)
+                    finally:
+                        setattr(fixture, attribute, original)
+            self.desktop.birth[self.form.pid] += 1
+            result = window.perform("fill", target, text="B1")
+            self.assertEqual(result.status, "blocked")
+            self.assertIn("Изменился экземпляр", result.reason)
+            self.assertFalse(result.input_sent)
+        self.assertEqual(self.form.writer.calls, [])
+
+    def test_off_target_change_does_not_verify_effect_or_trigger_another_write(self):
+        self.form.writer.change = False
+        self.form.writer.after_write = lambda: setattr(self.sibling.writer, "CurrentValue", "B1")
+        target = Target.from_element(self.form.element, review=False)
+        with self.desktop.bind(self.form) as window:
+            result = window.perform("fill", target, text="B1", timeout=0)
+            self.assertEqual(result.status, "unverified")
+            self.assertTrue(result.input_sent)
+            self.assertEqual(window.perform("fill", target, text="B1").status, "blocked")
+        self.assertEqual(self.form.writer.CurrentValue, "")
+        self.assertEqual(self.form.writer.calls, ["fill"])
+
+    def test_unreadable_or_changing_foreground_focus_blocks_preflight(self):
+        target = Target.from_element(self.form.element, review=False)
+        with self.desktop.bind(self.form) as window:
+            self.foreground.element.runtime = ()
+            result = window.perform("fill", target, text="B1")
+            self.assertEqual(result.status, "blocked")
+            self.assertIn("фокус", result.reason)
+            self.foreground.element.runtime = (10, 7)
+            self.desktop.api.user.GetForegroundWindow.side_effect = [10, 22]
+            result = window.perform("fill", target, text="B1")
+            self.assertEqual(result.status, "blocked")
+            self.assertIn("фокус", result.reason)
+        self.assertEqual(self.form.writer.calls, [])
+
+
 class NativePreflightTests(unittest.TestCase):
     def test_hidden_minimized_and_modal_windows_are_rejected_before_uia(self):
         api = _WindowsUIA.__new__(_WindowsUIA)
@@ -306,6 +524,7 @@ class NativePreflightTests(unittest.TestCase):
         ):
             with self.subTest(message=message):
                 api.user = SimpleNamespace(
+                    IsWindow=lambda hwnd: True,
                     IsWindowVisible=lambda hwnd: visible,
                     IsIconic=lambda hwnd: minimized,
                     IsWindowEnabled=lambda hwnd: enabled,

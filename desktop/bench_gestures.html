@@ -1,0 +1,105 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<title>Проверка жестов</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;color:#123238;font:18px "Segoe UI",sans-serif;background:#eff4f1}
+header,footer{display:flex;justify-content:space-between;align-items:center;padding:0 6vw}
+header{height:94px;background:#103b38;color:white}
+h1{font-size:26px;font-weight:600}
+main{height:calc(100vh - 175px);margin:18px 6vw 10px;background:white;border-radius:20px;position:relative;border:1px solid #d5e0dc;overflow:hidden}
+button{position:absolute;transform:translate(-50%,-50%);background:#086a50;color:white;font:600 29px "Segoe UI",sans-serif;min-width:192px;height:90px;border:0;border-radius:15px;box-shadow:0 5px 15px #082a2415}
+button[disabled]{opacity:1}
+aside{position:absolute;background:#fff;border:1px solid #ccd7d3;padding:18px 26px;box-shadow:0 4px 16px #11383218;border-radius:10px}
+section{position:absolute;top:9%;height:82%;width:48%;overflow-y:scroll;overscroll-behavior:contain;border:2px solid #c1e0d2;border-radius:12px}
+h2{font-size:19px;margin:0;padding:16px;background:#09634b;color:white;position:sticky;top:0}
+article{padding:18px 22px;border-bottom:1px solid #dbe5e1}
+footer{color:#4a6864;font-size:16px}
+</style>
+<header><h1 id="title"></h1><span>Проверка жестов Windows</span></header>
+<main id="field"></main>
+<footer><span id="state">Ожидание ввода</span><span>Esc — остановить серию</span></footer>
+<script>
+'use strict';
+const params=new URLSearchParams(location.search);
+const mode=params.get('mode');
+const seed=Number(params.get('seed'));
+const field=document.querySelector('main');
+const state=document.getElementById('state');
+const title=document.getElementById('title');
+title.textContent=({menu:'Контекстное меню',double:'Двойной щелчок',scroll:'Прокрутка списка',single:'Одиночное нажатие',start:'Смена позиции'})[mode];
+let randomState=seed;
+function random() {
+    randomState=(randomState+0x6d2b79f5)|0;
+    let x=Math.imul(randomState^(randomState>>>15),randomState|1);
+    x^=x+Math.imul(x^(x>>>7),x|61);
+    return ((x^(x>>>14))>>>0)/4294967296;
+}
+const started=performance.now();
+const result={mode,seed,id:params.get('id'),events:[],moved:null,effect:null,scroll:0};
+const ms=()=>Math.round((performance.now()-started)*10)/10;
+const publish=()=>field.dataset.result=JSON.stringify(result);
+function effect(text) {
+    result.effect??=ms();
+    state.textContent=text;
+    publish();
+}
+let target;
+if (mode==='scroll') {
+    target=document.createElement('section');
+    target.style.left=(5+random()*42)+'%';
+    const heading=document.createElement('h2');
+    heading.textContent='REPORTS';
+    target.append(heading);
+    for(let i=1;i<=35;i++) {
+        const row=document.createElement('article');
+        row.textContent='Отчёт за неделю '+String(i).padStart(2,'0');
+        target.append(row);
+    }
+    target.addEventListener('scroll',e=>{
+        if(!e.isTrusted)return;
+        result.scroll=target.scrollTop;
+        if(result.scroll>0)effect('Список прокручен');
+        publish();
+    });
+} else {
+    target=document.createElement('button');
+    target.textContent=mode==='menu'?'FILES':mode==='double'?'OPEN':'START';
+    const left=15+random()*70;
+    const top=18+random()*64;
+    target.style.left=left+'%';
+    target.style.top=top+'%';
+    if(mode==='start')setTimeout(()=>{
+        target.style.left=(left>50?left-36:left+36)+'%';
+        target.style.top=(top>50?top-30:top+30)+'%';
+        result.moved=ms();
+        state.textContent='Кнопка переместилась';
+        publish();
+    },450);
+}
+field.append(target);
+for (const kind of ['pointerdown','pointerup','pointercancel','click','contextmenu','dblclick','wheel']) {
+    document.addEventListener(kind,e=>{
+        if(!e.isTrusted)return;
+        const hit=target.contains(e.target);
+        result.events.push({kind,hit,button:e.button,ms:ms(),dy:e.deltaY||0,x:e.clientX,y:e.clientY});
+        if(kind==='contextmenu') {
+            e.preventDefault();
+            if(hit&&mode==='menu'&&!document.querySelector('aside')) {
+                const menu=document.createElement('aside');
+                menu.textContent='Открыть папку';
+                menu.style.left=Math.min(e.clientX,innerWidth-246)+'px';
+                menu.style.top=Math.min(e.clientY,innerHeight-110)+'px';
+                document.body.append(menu);
+                effect('Меню открыто');
+            }
+        }
+        if(hit&&kind==='dblclick'&&mode==='double')effect('Файл открыт');
+        if(hit&&kind==='click'&&(mode==='single'||(mode==='start'&&result.moved!==null)))effect('Команда выполнена');
+        publish();
+    },{capture:true,passive:kind==='wheel'});
+}
+publish();
+</script>
+</html>

@@ -12,6 +12,9 @@ def pointer_context(task, apps):
             raise RuntimeError("Выбранное окно больше недоступно")
         context["selected_app"] = apps[0]
         context["selection"] = "Пользователь уже выбрал окно для этой команды."
+    elif task.scene in ("buttons", "canvas", "moving") and len(apps) == 1:
+        context["selected_app"] = apps[0]
+        context["selection"] = "Окно для этой команды уже открыто и выбрано."
     elif task.previous_app in apps:
         context["previous_app"] = task.previous_app
     if task.pointer == "gesture" and task.scene in ("auto", "window"):
@@ -87,6 +90,9 @@ async def planning(task, apps, report, valid, batch):
                 raise RuntimeError("Пустой поток")
         except RuntimeError:
             if not valid() or queue.error is None:
+                raise
+            calls = report["calls"]
+            if calls and calls[-1].get("stream_error") in ("timeout", "http_401", "http_403", "http_429"):
                 raise
             report["stream_fallback"] = True
             mark("fallback")

@@ -47,7 +47,7 @@ footer{display:flex;gap:14px;flex-wrap:wrap;justify-content:space-between}
 .round-tools,#count-picker{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
 #count-picker[hidden]{display:none}
 #count-picker{font-size:14px;color:var(--muted);gap:8px}
-#count{font:inherit;font-weight:650;color:var(--green);background:#fff;border:1px solid var(--line);border-radius:9px;padding:7px 10px;cursor:pointer}
+#count-picker select{font:inherit;font-weight:650;color:var(--green);background:#fff;border:1px solid var(--line);border-radius:9px;padding:7px 10px;cursor:pointer}
 @media(max-width:1050px){
 header{flex-wrap:wrap}nav{width:100%;justify-content:space-evenly;order:3;flex-wrap:wrap;gap:4px}
 nav button{padding:8px 6px}}
@@ -65,7 +65,12 @@ p{font-size:14px}footer{font-size:12px}}
 </nav>
 <button id="reset"><svg aria-hidden="true" width="17" height="17" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 3v6h6M3 9a7 7 0 1 1 1 5"/></svg>Заново</button>
 </header>
-<div class="row"><div><h1></h1><p id="guide"></p></div><div class="round-tools"><label id="count-picker" hidden>Кнопок <select id="count"><option>4</option><option>6</option><option selected>8</option><option>12</option></select></label><div class="status" role="status"><span id="state"></span></div></div></div>
+<div class="row"><div><h1></h1><p id="guide"></p></div><div class="round-tools">
+<div id="count-picker" hidden>
+<label for="count">Кнопок</label><select id="count"><option>4</option><option>6</option><option selected>8</option><option>12</option></select>
+<label for="radius">Радиус</label><select id="radius"><option value="28">28 px</option><option value="36" selected>36 px</option><option value="66">66 px</option></select>
+</div>
+<div class="status" role="status"><span id="state"></span></div></div></div>
 <div id="field" data-mode="buttons" role="group" aria-label="Поле задания"></div>
 <dl id="metrics"></dl>
 <footer><span id="log"></span><span>Отсчёт с появления поля · R — начать заново</span></footer>

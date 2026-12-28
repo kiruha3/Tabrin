@@ -157,6 +157,17 @@ def pid(hwnd):
     return value.value
 
 
+def client_bounds(hwnd):
+    rect = w.RECT()
+    origin = w.POINT()
+    require(
+        user.GetClientRect(hwnd, c.byref(rect)) and user.ClientToScreen(hwnd, c.byref(origin)),
+        "Недоступны границы окна",
+    )
+    require(0 < rect.right * rect.bottom <= 16000000, "Недопустимый размер окна")
+    return origin.x, origin.y, origin.x + rect.right, origin.y + rect.bottom
+
+
 class DesktopTarget:
     def execute(self, steps, valid, vision=None):
         start = perf_counter()
@@ -219,6 +230,7 @@ class Window(DesktopTarget):
             "Окно сменилось или закрыто",
         )
         if self.monitor:
+            self.monitor.lookup()
             self.monitor.check_window(self.hwnd)
         if active:
             require(foreground() == self.hwnd, "Верните выбранное окно на передний план")
@@ -285,7 +297,18 @@ class Window(DesktopTarget):
             writer.SetValue(value)
 
     def elements(self, selector, limit):
-        self.verify()
+        for delay in (0, .03, .08):
+            if delay:
+                sleep(delay)
+            self.verify()
+            try:
+                return self._read_elements(selector, limit)
+            except COMError as error:
+                if error.hresult != UIA_E_ELEMENTNOTAVAILABLE:
+                    raise
+        raise RuntimeError("Элементы окна недоступны после обновления интерфейса")
+
+    def _read_elements(self, selector, limit):
         condition = automation.CreateTrueCondition()
         for key, prop in (("test_id", 30011), ("name", 30005)):
             if key in selector:
@@ -308,7 +331,8 @@ class Window(DesktopTarget):
             test_id = e.CachedAutomationId or ""
             role = ROLES.get(e.CachedControlType, "other")
             details = {"name": name, "test_id": test_id, "role": role}
-            if not name and not test_id and not selector or any(details[k] != v for k, v in selector.items()):
+            unnamed = not name and not test_id and not selector and role not in ("radio", "checkbox")
+            if unnamed or any(details[k] != v for k, v in selector.items()):
                 continue
             details.update(
                 name=name[:180],
@@ -443,14 +467,7 @@ class Window(DesktopTarget):
         return self
 
     def client_box(self):
-        rect = w.RECT()
-        origin = w.POINT()
-        require(
-            user.GetClientRect(self.hwnd, c.byref(rect)) and user.ClientToScreen(self.hwnd, c.byref(origin)),
-            "Недоступны границы окна",
-        )
-        require(0 < rect.right * rect.bottom <= 16000000, "Недопустимый размер окна")
-        return origin.x, origin.y, origin.x + rect.right, origin.y + rect.bottom
+        return client_bounds(self.hwnd)
 
     def capture(self, *, screenshot=False, area=None):
         import mss

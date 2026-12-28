@@ -16,13 +16,16 @@ const tasks = {
 const params = new URLSearchParams(location.search);
 const modeParam = params.get('mode');
 const countPicker = document.getElementById('count');
+const radiusPicker = document.getElementById('radius');
+const requestedRadius = params.get('radius');
+if (['28','36','66'].includes(requestedRadius)) radiusPicker.value = requestedRadius;
 const requestedCount = params.get('count');
 if (['4','6','8','12'].includes(requestedCount)) countPicker.value = requestedCount;
 const source = params.get('source');
 const seedParam = params.get('seed');
 const seed = /^\d{1,10}$/.test(seedParam) && Number(seedParam) <= 2147483647 ? Number(seedParam) : null;
 let mode = Object.hasOwn(tasks, modeParam) ? modeParam : 'buttons';
-const sliderGoal = 76;
+let sliderGoal, pathAmplitude;
 const radius = 23;
 const tolerance = 21;
 let result, started, svg, dragId = null, last, crossed, width, height, samples, lastSample, moveTimer;
@@ -119,12 +122,18 @@ function drawMoving() {
     field.append(canvas);
     const ctx = canvas.getContext('2d');
     ctx.scale(scale,scale);
-    const radius = Math.max(1,Math.min(28,Math.floor(Math.min(width,height)/10)));
+    result.target_count = Number(countPicker.value);
+    const sizes = Array.from({length:result.target_count},(_,index)=>{
+        const cols = index+1, rows = Math.ceil(result.target_count/cols);
+        const cellWidth = width/cols, cellHeight = height/rows;
+        return {cols,rows,cellWidth,cellHeight,side:Math.min(cellWidth,cellHeight)};
+    });
+    const grid = sizes.reduce((a,b)=>a.side>=b.side ? a : b);
+    const radius = Math.max(1,Math.min(Number(radiusPicker.value),Math.floor(grid.side/2)-4));
     const inset = radius+4;
     const balls = [];
     result.order = [];
     result.intervals_ms = [];
-    result.target_count = Number(countPicker.value);
     result.diameter_px = radius*2;
     result.run_id = crypto.randomUUID();
     for (let number=1;number<=result.target_count;number++) {
@@ -136,9 +145,17 @@ function drawMoving() {
             const y = inset+Math.random()*(height-2*inset);
             const gap = Math.min(...balls.map(b=>Math.hypot(x-b.x,y-b.y)));
             if (!best || gap>best.gap) best = {x,y,gap};
-            if (gap>Math.min(width,height)*.32) break;
+            if (gap>Math.max(2*inset,Math.min(width,height)*.32)) break;
         }
         balls.push({...best,number,speed,vx:speed*Math.cos(angle),vy:speed*Math.sin(angle)});
+    }
+    if (balls.some(ball=>ball.gap<2*inset)) {
+        const cells = Array.from({length:grid.cols*grid.rows},(_,i)=>i);
+        for (const ball of balls) {
+            const [cell] = cells.splice(Math.floor(Math.random()*cells.length),1);
+            ball.x = (cell%grid.cols)*grid.cellWidth+inset+Math.random()*(grid.cellWidth-2*inset);
+            ball.y = Math.floor(cell/grid.cols)*grid.cellHeight+inset+Math.random()*(grid.cellHeight-2*inset);
+        }
     }
     function step(dt) {
         for (const b of balls) {
@@ -148,14 +165,26 @@ function drawMoving() {
             b.x = clamp(x,inset,width-inset);
             b.y = clamp(y,inset,height-inset);
         }
+        for (let pass=0;pass<8;pass++) {
+            if (!resolveContacts()) break;
+        }
+    }
+    function resolveContacts() {
+        let touching = false;
         for (let i=0;i<balls.length;i++) {
             const a = balls[i];
             for (let j=i+1;j<balls.length;j++) {
                 const b = balls[j];
                 const dx = a.x-b.x, dy = a.y-b.y;
                 const d = Math.hypot(dx,dy);
-                if (d>=2*radius+8 || !d) continue;
-                const nx = dx/d, ny = dy/d;
+                const overlap = 2*inset-d;
+                if (overlap<=.01) continue;
+                touching = true;
+                const nx = d ? dx/d : 1, ny = d ? dy/d : 0;
+                a.x = clamp(a.x+nx*overlap/2,inset,width-inset);
+                a.y = clamp(a.y+ny*overlap/2,inset,height-inset);
+                b.x = clamp(b.x-nx*overlap/2,inset,width-inset);
+                b.y = clamp(b.y-ny*overlap/2,inset,height-inset);
                 const approach = (a.vx-b.vx)*nx+(a.vy-b.vy)*ny;
                 if (approach>=0) continue;
                 a.vx -= approach*nx;
@@ -169,6 +198,7 @@ function drawMoving() {
                 }
             }
         }
+        return touching;
     }
     function paint() {
         ctx.clearRect(0,0,width,height);
@@ -212,6 +242,8 @@ function drawMoving() {
         paint();
         animation = requestAnimationFrame(frame);
     }
+    const displayedRadius = radius===Number(radiusPicker.value) ? 'радиус '+radius+' px' : 'радиус уменьшен до '+radius+' px по размеру поля';
+    document.getElementById('guide').textContent = 'По порядку от 1 до '+result.target_count+' · '+displayedRadius+' · одна попытка на кнопку';
     log.textContent = 'Диаметр '+result.diameter_px+' пкс · скорость 64–112 пкс/с';
     canvas.addEventListener('pointerdown',event=>{
         if (!event.isTrusted || !event.isPrimary || result.ok!==null || event.button!==0) return;
@@ -220,7 +252,7 @@ function drawMoving() {
         const y = (event.clientY-bounds.top)*height/bounds.height;
         const distance = b => Math.hypot(x-b.x,y-b.y);
         const expected = balls[result.attempts.length];
-        const hit = balls.find(b=>distance(b)<=radius);
+        const hit = balls.findLast(b=>distance(b)<=radius);
         const attempt = {button:hit?.number ?? null,ms:now(),expected:expected.number,
                          x,y,distance_px:Math.round(distance(expected)*10)/10};
         result.first_ms ??= attempt.ms;
@@ -307,13 +339,15 @@ const endX = () => width-startX();
 const sliderX = value => startX()+(endX()-startX())*value/100;
 function pathY(x) {
     const t = (x-startX())/(endX()-startX());
-    return height*(.5-.235*Math.sin(2*Math.PI*t));
+    return height*(.5-pathAmplitude*Math.sin(2*Math.PI*t));
 }
-function drawMotion() {
+function drawMotion(random) {
     const y = height/2;
     const a = startX(), b = endX();
     if (mode === 'slider') {
-        result.value = 15;
+        result.value = 8+Math.floor(random()*22);
+        sliderGoal = 60+Math.floor(random()*33);
+        result.initial = result.value;
         result.goal = sliderGoal;
         const goal = sliderX(sliderGoal);
         shape('line',{x1:a,y1:y,x2:b,y2:y,stroke:'#b7d5cb','stroke-width':12,'stroke-linecap':'round'});
@@ -327,6 +361,8 @@ function drawMotion() {
         shape('circle',{id:'handle',cx:sliderX(result.value),cy:y,r:radius,fill:'#107964'});
         log.textContent = 'Потяните ручку вправо';
     } else {
+        pathAmplitude = (.14+.13*random())*(random()<.5 ? -1 : 1);
+        result.amplitude = pathAmplitude;
         result.exits = 0;
         result.travel_px = 0;
         result.inside_px = 0;
@@ -357,7 +393,7 @@ function sample(point) {
         const y = last.y+(point.y-last.y)*i/count;
         const dx = x-clamp(x,startX(),endX());
         const t = (x-dx-startX())/(endX()-startX());
-        const slope = -.235*height*2*Math.PI*Math.cos(2*Math.PI*t)/(endX()-startX());
+        const slope = -pathAmplitude*height*2*Math.PI*Math.cos(2*Math.PI*t)/(endX()-startX());
         const outside = Math.hypot(dx,(y-pathY(x-dx))/Math.hypot(1,slope))>tolerance;
         if (outside && !crossed) result.exits++;
         crossed = outside;
@@ -397,6 +433,7 @@ function down(event) {
     field.setPointerCapture(dragId);
     status('Идёт движение');
     result.down_at = lastSample = event.timeStamp;
+    result.pressed_ms = now();
     if (mode === 'path') {
         samples.add(clamp(Math.round(last.x),startX(),endX()));
         document.getElementById('trail').setAttribute('points',last.x+','+last.y);
@@ -417,6 +454,7 @@ function move(event) {
 function up(event) {
     if (!event.isTrusted || dragId !== event.pointerId || result.ok !== null) return;
     move(event);
+    result.released_ms = now();
     result.drag_ms = Math.round((event.timeStamp-result.down_at)*10)/10;
     delete result.down_at;
     dragId = null;
@@ -461,9 +499,6 @@ function reset(next=mode) {
         return item;
     }));
     document.getElementById('count-picker').hidden = mode!=='moving';
-    if (mode==='moving') {
-        document.getElementById('guide').textContent = 'Нажимайте от 1 до '+countPicker.value+' по порядку. Одна попытка на каждую кнопку.';
-    }
     status(mode==='moving' ? 'Первая кнопка — 1' : 'Готово к старту');
     field.replaceChildren();
     field.dataset.mode = mode;
@@ -477,7 +512,7 @@ function reset(next=mode) {
     else if (mode === 'buttons') drawButtons(random);
     else if (mode === 'canvas') drawCanvas(random);
     else if (mode === 'stream') drawStream();
-    else drawMotion();
+    else drawMotion(random);
     report();
     started = performance.now();
 }
@@ -491,6 +526,7 @@ window.addEventListener('blur',cancel);
 document.querySelectorAll('[data-test]').forEach(button=>button.onclick=()=>reset(button.dataset.test));
 document.getElementById('reset').onclick=()=>reset();
 countPicker.onchange = () => reset('moving');
+radiusPicker.onchange = () => reset('moving');
 window.addEventListener('keydown',e=>{if(e.code==='KeyR' && !e.repeat && !e.ctrlKey && !e.metaKey && !e.altKey)reset()});
 new ResizeObserver(()=>{
     if (field.clientWidth!==width || field.clientHeight!==height) reset();

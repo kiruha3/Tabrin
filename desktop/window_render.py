@@ -42,7 +42,8 @@ def render_client(hwnd, width, height):
         require(original, "Не удалось подготовить кадр окна")
         require(user.PrintWindow(hwnd, dc, PW_CLIENTONLY | PW_RENDERFULLCONTENT), "Окно не поддерживает отдельный захват")
         gdi.GdiFlush()
-        image = Image.frombytes("RGB", (width, height), c.string_at(pixels, width * height * 4), "raw", "BGRX")
+        buffer = (c.c_char * (width * height * 4)).from_address(pixels.value)
+        image = Image.frombytes("RGB", (width, height), buffer, "raw", "BGRX")
         require(any(lo != hi for lo, hi in image.getextrema()), "Окно вернуло пустой кадр")
         return image
     finally:

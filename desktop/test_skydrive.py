@@ -7,10 +7,19 @@ import httpx
 from pydantic import ValidationError
 
 from . import sky_agent as agent, sky_controls as ui, skydrive as sky
-from .bench_skydrive import summarize
+from .bench_skydrive import GOALS, summarize
 
 
 class ModelTests(unittest.IsolatedAsyncioTestCase):
+    async def test_unavailable_provider_never_uses_dream(self):
+        client = AsyncMock()
+        with patch.object(sky.os, "getenv") as env:
+            for name in ("codex", "", "unexpected"):
+                with self.assertRaisesRegex(RuntimeError, "не поддерживается"):
+                    await sky.request(client, name, "/models")
+            env.assert_not_called()
+        client.request.assert_not_awaited()
+
     async def test_only_dream_has_credentials(self):
         requests = []
 
@@ -44,6 +53,38 @@ class ModelTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(ValidationError):
                 sky.Task(scene=scene, goal="По порядку", target_count=size)
         self.assertEqual(sky.Task(scene="canvas", goal="По порядку", seed=101).seed, 101)
+
+    def test_radius_applies_only_to_moving_and_keeps_old_api_size(self):
+        self.assertEqual(sky.Task(scene="moving", goal="Click").target_radius, 28)
+        for radius in (28, 36, 66):
+            self.assertEqual(sky.Task(scene="moving", goal="Click", target_radius=radius).target_radius, radius)
+        for scene, radius in (("canvas", 36), ("moving", 65), ("moving", 0)):
+            with self.assertRaises(ValidationError):
+                sky.Task(scene=scene, goal="Click", target_radius=radius)
+
+    async def test_moving_gesture_reports_requested_rate_even_on_interruption(self):
+        for rate in (0, 5, 10, 15):
+            task = sky.Task(scene="moving", pointer="gesture", goal="Click", stream_fps=rate)
+            with patch.object(sky, "session", side_effect=RuntimeError("Interrupted")):
+                report = await sky.run(task, None, None, "", AsyncMock(return_value=False))
+            self.assertEqual(report["stream_fps"], rate)
+            self.assertEqual(report["error"], "Interrupted")
+
+    def test_moving_frame_rate_requires_gestures(self):
+        for options in (dict(surface="browser"), dict(pointer="locate"), dict(surface="browser", pointer="gesture", scene="canvas"),
+                        dict(pointer="gesture", scene="canvas"), dict(pointer="gesture", stream_fps=16)):
+            with self.subTest(options=options), self.assertRaises(ValidationError):
+                sky.Task(**(dict(scene="moving", goal="Click", stream_fps=10) | options))
+        self.assertEqual(sky.Task(scene="auto", engine="direct", goal="Click", stream_fps=12).stream_fps, 12)
+
+    def test_page_gestures_are_opt_in_on_click_benches(self):
+        for scene in ("canvas", "moving"):
+            options = dict(scene=scene, goal="Click", surface="browser")
+            self.assertEqual(sky.Task(**options).pointer, "locate")
+            task = sky.Task(**options, pointer="gesture", stream_fps=10 if scene=="moving" else 0)
+            self.assertEqual((task.engine, task.pointer), ("direct","gesture"))
+        with self.assertRaises(ValidationError):
+            sky.Task(scene="journey", goal=GOALS["journey"], surface="browser", pointer="gesture")
 
     def test_completed_series_can_have_misses_but_cannot_claim_a_win(self):
         attempts = [dict(expected=i, button=i if i%2 == 0 else None, distance_px=28 if i%2 == 0 else 41)
@@ -224,6 +265,7 @@ class AutoTests(unittest.IsolatedAsyncioTestCase):
                 patch.object(sky, "complete", new=AsyncMock(side_effect=responses)) as call,
             ):
                 await sky.route_window(task, report, self.worker, None, self.valid)
+            self.assertFalse(report["verified"])
             self.assertEqual([x.args[4].label for x in execute.call_args_list], ["Настройки", "Тема"])
             self.assertEqual(call.await_count, 3 if pinned else 4)
             self.assertNotIn("private caption", str([x.args[3] for x in call.call_args_list]))
@@ -258,6 +300,18 @@ class AutoTests(unittest.IsolatedAsyncioTestCase):
             await agent.work(self.task, self.window, self.report, self.worker, self.valid, complete)
         self.assertEqual(execute.call_count, 2)
 
+    async def test_moved_button_cannot_repeat_after_reaim(self):
+        from dataclasses import replace
+
+        item = self.entry("Открыть")
+        moved = replace(item, rect=(250, 120, 270, 140))
+        complete = AsyncMock(return_value='{"steps":[{"action":"click","id":1}]}')
+        with (patch.object(ui, "observe", side_effect=[[item], [moved]]),
+              patch.object(ui, "execute", return_value={"reaimed": True}) as execute,
+              self.assertRaisesRegex(RuntimeError, "Повтор")):
+            await agent.work(self.task, self.window, self.report, self.worker, self.valid, complete)
+        execute.assert_called_once()
+
     def test_stale_control_rejected(self):
         with patch.object(ui, "controls", return_value=[]), self.assertRaisesRegex(RuntimeError, "изменился"):
             ui.execute(self.window, self.valid, ui.Accessible(), agent.Action(action="click", id=1), self.entry("A"))
@@ -284,7 +338,7 @@ class AutoTests(unittest.IsolatedAsyncioTestCase):
         complete = AsyncMock(side_effect=['{"steps":[{"action":"ask","text":"Какую тему?"}]}',
                                           '{"steps":[{"action":"click","id":1,"finish_if":"gone"}]}'])
         start, end = [self.entry("Тёмная")], [self.entry("Готово")]
-        with (patch.object(ui, "observe", side_effect=[start, start, end]),
+        with (patch.object(ui, "observe", side_effect=[start, start, end, end]),
               patch.object(ui, "execute", return_value={}) as execute,
               patch.object(sky_windows, "inventory") as inventory,
               patch.object(sky_windows, "activate", return_value=self.window),
@@ -308,12 +362,21 @@ class AutoTests(unittest.IsolatedAsyncioTestCase):
         button = self.entry("Далее")
         complete = AsyncMock(return_value='{"steps":[{"action":"fill","id":1,"text":"A"},'
                                           '{"action":"click","id":2,"finish_if":"gone"}]}')
-        observations = [[field, button], [replace(field, state="occupied"), button], [self.entry("Назад")]]
+        observations = [[field, button], [replace(field, state="occupied"), button], [self.entry("Назад")], [self.entry("Назад")]]
         with patch.object(ui, "observe", side_effect=observations), patch.object(ui, "execute", return_value={}) as execute:
             await agent.work(self.task, self.window, self.report, self.worker, self.valid, complete)
         self.assertEqual(execute.call_count, 2)
         complete.assert_awaited_once()
         self.assertTrue(all(step["verified"] for step in self.report["steps"]))
+
+    async def test_unverified_click_and_done_cannot_confirm_unchanged_form(self):
+        plan = AsyncMock(side_effect=['{"steps":[{"action":"click","id":1}]}', '{"steps":[{"action":"done"}]}'])
+        with patch.object(ui, "observe", return_value=[self.entry("Первый")]), patch.object(
+                ui, "execute", return_value={}) as execute:
+            await agent.work(self.task, self.window, self.report, self.worker, self.valid, plan)
+        self.assertFalse(self.report["verified"])
+        self.assertEqual(self.report["effect"], "unknown")
+        execute.assert_called_once()
 
     async def test_no_success_without_action(self):
         with patch.object(ui, "observe", return_value=[]), self.assertRaisesRegex(RuntimeError, "Нет подтверждённых"):
@@ -339,7 +402,7 @@ class AutoTests(unittest.IsolatedAsyncioTestCase):
 
         source = tg.Telegram()
         field = SimpleNamespace(CurrentName="Сообщение", CurrentIsPassword=False, CurrentProcessId=42)
-        with (patch.object(tg, "search_field", return_value=(None, None, SimpleNamespace(CurrentValue=""))),
+        with (patch.object(tg, "search_field", return_value=(None, object(), SimpleNamespace(CurrentValue=""))),
               patch.object(tg, "item", side_effect=lambda *a, **k: a[2]),
               patch.object(tg, "visible_class", return_value=[field]),
               patch.object(tg, "value_of", return_value=SimpleNamespace(CurrentValue="private draft")),
@@ -514,3 +577,35 @@ class AutoTests(unittest.IsolatedAsyncioTestCase):
             window.return_value.pid = 93
             sky_windows.activate(("telegram.exe", 77, 12), lambda: True)
         window.return_value.root.SetFocus.assert_not_called()
+
+    def test_cancel_during_window_verification_never_requests_focus(self):
+        from . import sky_windows
+
+        with (
+            patch.object(sky_windows, "guard"), patch.object(sky_windows, "cursor"),
+            patch.object(sky_windows, "Window") as window, patch.object(sky_windows, "user") as user,
+            patch.object(sky_windows, "foreground", return_value=88),
+        ):
+            window.return_value.pid = 12
+            window.return_value.info = {"app": "sample.exe"}
+            valid = iter([True, False])
+            with self.assertRaisesRegex(RuntimeError, "остановлена"):
+                sky_windows.activate(("sample.exe", 77, 12), lambda: next(valid))
+            user.SetForegroundWindow.assert_not_called()
+            window.return_value.root.SetFocus.assert_not_called()
+
+    def test_single_activation_does_not_request_a_second_focus_change(self):
+        from . import sky_windows
+
+        with (
+            patch.object(sky_windows, "guard"), patch.object(sky_windows, "cursor"),
+            patch.object(sky_windows, "Window") as window, patch.object(sky_windows, "user") as user,
+            patch.object(sky_windows, "foreground", return_value=88),
+            patch.object(sky_windows, "wait_for", side_effect=RuntimeError("Нет фокуса")),
+        ):
+            window.return_value.pid = 12
+            window.return_value.info = {"app": "sample.exe"}
+            with self.assertRaisesRegex(RuntimeError, "Нет фокуса"):
+                sky_windows.activate(("sample.exe", 77, 12), lambda: True, allow_focus_fallback=False)
+            user.SetForegroundWindow.assert_called_once_with(77)
+            window.return_value.root.SetFocus.assert_not_called()

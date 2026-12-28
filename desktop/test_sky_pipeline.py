@@ -33,6 +33,14 @@ class StreamTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(RuntimeError):
             sky_queue.pointer_context(pinned, ["first.exe", "second.exe"])
 
+    def test_selected_bench_has_no_supplied_targets(self):
+        for scene in ("buttons", "canvas", "moving"):
+            task = skydrive.Task(goal="Нажми по порядку", scene=scene, engine="direct")
+            context = sky_queue.pointer_context(task, ["test.exe"])
+            self.assertEqual(context["selected_app"], "test.exe")
+            self.assertEqual(set(context), {"goal", "apps", "selected_app", "selection"})
+            self.assertEqual(context["goal"], task.goal)
+
     async def test_click_before_last_token_and_ordered_input(self):
         action = asyncio.Event()
         order = []
@@ -93,6 +101,19 @@ class StreamTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(targets)
         self.assertTrue(self.report["stream_fallback"])
         self.batch.assert_awaited_once()
+
+    async def test_timeout_and_rate_limit_do_not_restart_the_same_request(self):
+        async def failed(client, task, context, calls, mark):
+            calls.append(dict(stream_error=reason))
+            raise RuntimeError("failed")
+            yield
+
+        for reason in ("timeout", "http_429", "http_401", "http_403"):
+            with self.subTest(reason=reason), self.assertRaisesRegex(RuntimeError, "failed"):
+                async with self.open(failed):
+                    self.fail("unexpected plan")
+            self.assertFalse(self.report["stream_fallback"])
+        self.batch.assert_not_awaited()
 
     async def test_cancel_stalled_producer(self):
         opened, closed = asyncio.Event(), asyncio.Event()

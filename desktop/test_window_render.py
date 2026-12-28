@@ -3,8 +3,93 @@ from unittest.mock import Mock, patch
 
 from PIL import Image
 
-from . import sky_controls, window
+from . import sky_controls, win_ui, window
 from .sky_agent import Action
+
+
+class OverlayTests(unittest.TestCase):
+    def setUp(self):
+        self.layer = Mock(CurrentNativeWindowHandle=80, CurrentIsPassword=False)
+        self.user = self.enterContext(patch.object(win_ui, "user"))
+        self.user.GetWindowLongW.return_value = win_ui.WS_EX_NOACTIVATE | win_ui.WS_EX_LAYERED | win_ui.WS_EX_TOOLWINDOW
+        self.user.GetForegroundWindow.return_value = 7
+        self.user.WindowFromPoint.return_value = 8
+        self.user.GetAncestor.return_value = 7
+        self.hit = self.enterContext(patch.object(win_ui, "accessible_hit"))
+        self.hit.return_value = Mock(CurrentControlType=50026, CurrentIsPassword=False, CurrentIsOffscreen=False)
+        self.enterContext(patch.object(win_ui, "bounds", return_value=(1, 2, 20, 40)))
+
+    def resolve(self):
+        return win_ui.resolve_overlay(self.layer, 7, 5, 6)
+
+    def test_requires_native_hit_on_focused_window(self):
+        self.assertIs(self.resolve(), self.hit.return_value)
+        self.hit.assert_called_once_with(8, 5, 6)
+        self.user.GetAncestor.return_value = 80
+        with self.assertRaises(RuntimeError):
+            self.resolve()
+        self.hit.assert_called_once()
+
+    def test_overlay_requires_exact_runtime_even_for_nested_send(self):
+        action = self.hit.return_value
+        action.CurrentControlType = 50000
+        action.CurrentName = "Send"
+        action.GetRuntimeId.return_value = (2,)
+        option = Mock(CurrentControlType=50007, CurrentIsPassword=False)
+        option.GetRuntimeId.return_value = (1,)
+        with patch.object(win_ui, "automation") as automation:
+            automation.RawViewWalker.GetParentElement.return_value = option
+            for top in (self.layer, action):
+                automation.ElementFromPoint.return_value = top
+                action.CurrentNativeWindowHandle = 7
+                self.assertFalse(win_ui.at_point(5, 6, (1,), 7))
+                self.assertTrue(win_ui.at_point(5, 6, (2,), 7))
+            automation.RawViewWalker.GetParentElement.assert_not_called()
+
+    def test_nested_toggle_selection_or_invoke_cannot_match_parent(self):
+        option = Mock(CurrentControlType=50007, CurrentIsPassword=False)
+        option.GetRuntimeId.return_value = (1,)
+        child = Mock(CurrentNativeWindowHandle=0, CurrentIsPassword=False)
+        child.GetRuntimeId.return_value = (2,)
+        with patch.object(win_ui, "automation") as automation:
+            automation.RawViewWalker.GetParentElement.return_value = option
+            automation.ElementFromPoint.return_value = child
+            child.GetCurrentPropertyValue.return_value = False
+            for kind in (50000, 50002, 50013, 50031):
+                child.CurrentControlType = kind
+                self.assertFalse(win_ui.at_point(5, 6, (1,), 7))
+            child.CurrentControlType = 50025
+            for prop in (win_ui.uia.UIA_IsInvokePatternAvailablePropertyId,
+                         win_ui.uia.UIA_IsTogglePatternAvailablePropertyId,
+                         win_ui.uia.UIA_IsSelectionItemPatternAvailablePropertyId):
+                child.GetCurrentPropertyValue.side_effect = lambda key: key == prop
+                self.assertFalse(win_ui.at_point(5, 6, (1,), 7))
+            automation.RawViewWalker.GetParentElement.assert_not_called()
+            child.GetCurrentPropertyValue.side_effect = None
+            child.CurrentControlType = 50020
+            self.assertTrue(win_ui.at_point(5, 6, (1,), 7))
+
+    def test_accessibility_error_cancels_the_action(self):
+        self.hit.side_effect = OSError("no client")
+        with self.assertRaisesRegex(RuntimeError, "под прозрачным слоем"):
+            self.resolve()
+
+    def test_no_resolution_through_regular_window_or_protected_layer(self):
+        self.layer.CurrentIsPassword = True
+        self.assertIs(self.resolve(), self.layer)
+        self.layer.CurrentIsPassword = False
+        self.user.GetWindowLongW.return_value = win_ui.WS_EX_LAYERED
+        self.assertIs(self.resolve(), self.layer)
+        self.hit.assert_not_called()
+
+    def test_rejects_changed_hit_and_password(self):
+        self.user.WindowFromPoint.side_effect = [8, 80]
+        with self.assertRaises(RuntimeError):
+            self.resolve()
+        self.user.WindowFromPoint.side_effect = None
+        self.hit.return_value.CurrentIsPassword = True
+        with self.assertRaises(RuntimeError):
+            self.resolve()
 
 
 class WindowRenderTests(unittest.TestCase):
@@ -89,6 +174,8 @@ class WindowRenderTests(unittest.TestCase):
     @patch("desktop.sky_controls.cursor", return_value=(10, 10))
     @patch("desktop.vision.verify_scene")
     def test_local_search_projection_rechecks_full_frame(self, verify, mouse):
+        self.win.pid = 42
+        self.enterContext(patch("desktop.sky_frame_access.geometry", return_value=(self.box, 1, "test-monitor")))
         frame = Image.new("RGB", (700, 500), "white")
         self.win.capture = Mock(return_value=(self.box, frame))
         entry = sky_controls.Item("option", "A", (1,), (400, 300, 610, 380), "result", "", False)

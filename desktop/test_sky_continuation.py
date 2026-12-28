@@ -5,7 +5,8 @@ import unittest
 from unittest.mock import AsyncMock, patch
 
 from . import server, sky_agent, sky_controls, sky_direct, sky_windows, skydrive, vision
-from .sky_pointer import InputStep, PointerPlan
+from .sky_pointer import CheckedClick, InputStep, PointerPlan
+from .win_ui import InputSent
 
 
 DISPLAY_NAME = "Макет Альфа"
@@ -257,6 +258,85 @@ class ContinuationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.source.inputs, [("fill", (1,), DISPLAY_NAME), ("click", (SECOND,), "")])
         self.assertFalse("review" in report, f"Предпросмотр открыт для {report.get('review', {}).get('target')}")
         self.plan.assert_awaited_once()
+
+
+class CheckedForm:
+    label = "Карточка готова"
+    hwnd = 13
+    pid = 81
+    identity = (55,)
+    info = {"app": "sample-form.exe"}
+
+    def __init__(self, outcomes):
+        self.outcomes = deque(outcomes)
+        self.observed = []
+        self.clicks = []
+
+    def elements(self, selector, limit):
+        if selector == {"role": "document"}:
+            return [(SimpleNamespace(GetRuntimeId=lambda: (55, 1)), {})]
+        candidates = {"Индикатор": (55, 2)}
+        if self.clicks:
+            visible = self.outcomes.popleft() if self.outcomes else ()
+            candidates.update({label: (55, identity) for label, identity in visible})
+            self.observed.append(tuple(candidates))
+        runtime = candidates.get(selector["name"])
+        return [(SimpleNamespace(GetRuntimeId=lambda: runtime), {})] if runtime else []
+
+    def point(self, window, vision, target, valid):
+        self.clicks.append(target)
+        return dict(action="click", label=target, verified=False)
+
+
+class CheckedFormTests(unittest.IsolatedAsyncioTestCase):
+    async def route(self, form, report):
+        task = skydrive.Task(scene="auto", engine="direct", goal=f"Нажми кнопку и дождись «{form.label}»")
+        plan = PointerPlan(action="point", app=form.info["app"], targets=[
+            CheckedClick(action="click", target="open card", appears=form.label),
+        ])
+        self.planner = AsyncMock(return_value=plan)
+        async def worker(func, *args):
+            return func(*args)
+
+        with (
+            patch.object(sky_windows, "inventory", return_value=[(form.info["app"], form.hwnd, form.pid)]),
+            patch.object(sky_windows, "activate", return_value=form),
+            patch.object(sky_direct.ui, "adapter", return_value=sky_controls.Accessible()),
+            patch.object(sky_direct, "title", return_value="Стенд карточек"),
+            patch.object(vision, "Vision", return_value=SimpleNamespace(close=lambda: None)),
+            patch.object(skydrive, "plan_pointer", self.planner),
+            patch.object(sky_direct.sky_pointer, "point", side_effect=form.point),
+        ):
+            await skydrive.route_window(task, report, worker, None, lambda: True)
+
+    async def test_checked_click_waits_past_transient_and_unrelated_elements(self):
+        title = CheckedForm.label
+        form = CheckedForm([
+            (("Загрузка", 3),), ((title, 4),), (), ((title, 5),), ((title, 5),),
+        ])
+        report = dict(steps=[], calls=[])
+
+        await self.route(form, report)
+
+        self.assertEqual(len(form.observed), 5)
+        self.assertEqual(form.clicks, ["open card"])
+        self.assertTrue(report["steps"][-1]["verified"])
+        self.assertEqual(report["steps"][-1]["effect"], "appeared")
+        self.planner.assert_awaited_once()
+
+    async def test_checked_click_times_out_on_unchanged_form_without_retry_or_replan(self):
+        form = CheckedForm(())
+        report = dict(steps=[], calls=[])
+
+        with self.assertRaisesRegex(InputSent, "Ожидаемый элемент не появился"):
+            await self.route(form, report)
+
+        self.assertGreater(len(form.observed), 1)
+        self.assertEqual(set(form.observed), {("Индикатор",)})
+        self.assertEqual(form.clicks, ["open card"])
+        self.assertFalse(report["steps"][-1]["verified"])
+        self.assertNotIn("effect", report["steps"][-1])
+        self.planner.assert_awaited_once()
 
 
 if __name__ == "__main__":

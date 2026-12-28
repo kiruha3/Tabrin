@@ -1,0 +1,123 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>Skydrive Form Bench</title>
+<style>
+:root { color-scheme: light; font-family: system-ui, sans-serif; color: #173835; background: #f3f8f6; }
+body { margin: 0; min-height: 100vh; display: grid; place-items: center; }
+main { width: min(460px, calc(100vw - 48px)); padding: 40px 0; }
+h1 { margin: 0 0 24px; font-size: 36px; }
+h2 { margin: 0 0 12px; font-size: 22px; }
+p, label { font-size: 20px; }
+button, input { box-sizing: border-box; display: block; width: 100%; border-radius: 12px; font: inherit; }
+button { margin-top: 20px; min-height: 72px; border: 0; background: #09624d; color: white; font-size: 26px; font-weight: 650; }
+input { margin-top: 9px; padding: 12px; min-height: 55px; border: 1px solid #09624d; background: white; color: #173835; }
+section + section { margin-top: 24px; }
+[data-view="form"] { text-align: center; }
+#spinner { width: 27px; height: 27px; margin: 24px auto; border: 5px solid #c9dfd6; border-left-color: #09624d; border-radius: 50%; animation: spin .75s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
+#ready { margin-top: 34px; font-weight: 700; font-size: 31px; }
+[hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<main data-view="form" id="form" hidden>
+    <h1>Проверка заявки</h1>
+    <p id="sample"></p>
+    <div id="spinner" aria-hidden="true"></div>
+    <button id="start" data-target="start" type="button">Начать</button>
+    <button id="next" data-target="next" type="button" hidden>Далее</button>
+    <p id="ready" role="status" hidden>Заявка готова</p>
+</main>
+<main id="choice" hidden>
+    <h1>Проверка двух полей</h1>
+    <div id="options">
+        <section id="first-panel">
+            <h2>Первый образец</h2>
+            <label for="first">Образец</label>
+            <input id="first" data-target="first" aria-label="Первый образец" type="text" autocomplete="off">
+        </section>
+        <section id="second-panel">
+            <h2>Второй образец</h2>
+            <label for="second">Образец</label>
+            <input id="second" data-target="second" aria-label="Второй образец" type="text" autocomplete="off">
+        </section>
+    </div>
+</main>
+<script>
+'use strict';
+const byId = id => document.getElementById(id);
+const query = new URLSearchParams(location.search);
+const scenario = query.get('case');
+const nonce = query.get('nonce');
+const seed = Number(query.get('seed'));
+if (!['delayed', 'unchanged', 'choice', 'cancel'].includes(scenario)
+    || !/^[0-9a-f]{24}$/.test(nonce) || !/^\d+$/.test(query.get('seed'))
+    || !Number.isInteger(seed) || seed < 0 || seed > 2147483647) {
+    throw new Error('Invalid bench parameters');
+}
+document.title = 'Skydrive Form Bench ' + nonce;
+const isForm = scenario === 'delayed' || scenario === 'unchanged';
+byId('form').hidden = !isForm;
+byId('choice').hidden = isForm;
+byId('sample').textContent = 'Образец ' + (1000 + seed % 9000);
+if (seed % 2) byId('options').prepend(byId('second-panel'));
+const startDelay = 1100 + 75 * (seed % 5);
+const finalDelay = 650 + 90 * (seed % 4);
+const started = performance.now();
+const clock = () => Math.round((performance.now() - started) * 10) / 10;
+const events = [];
+let overflow = false;
+let stage = 'initial';
+function record(kind, target) {
+    if (events.length < 128) events.push({kind,target,ms:clock()});
+    else overflow = true;
+}
+for (const kind of ['pointerdown', 'click', 'keydown', 'input', 'wheel']) {
+    document.addEventListener(kind, event => {
+        if (event.isTrusted) record(kind, event.target?.closest?.('[data-target]')?.dataset.target || 'other');
+    }, true);
+}
+byId('start').addEventListener('click', event => {
+    if (!isForm || !event.isTrusted || stage !== 'initial') return;
+    stage = 'waiting';
+    if (scenario === 'unchanged') return;
+    setTimeout(() => {
+        byId('start').hidden = true;
+        byId('next').hidden = false;
+        stage = 'next';
+        record('effect', 'next');
+    }, startDelay);
+});
+byId('next').addEventListener('click', event => {
+    if (scenario !== 'delayed' || !event.isTrusted || stage !== 'next') return;
+    stage = 'finishing';
+    setTimeout(() => {
+        byId('next').hidden = true;
+        byId('spinner').hidden = true;
+        byId('ready').hidden = false;
+        stage = 'ready';
+        record('effect', 'ready');
+    }, finalDelay);
+});
+function visible(name) {
+    const element = byId(name);
+    const rect = element.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0 && rect.top < innerHeight && rect.left < innerWidth
+        && rect.bottom > 0 && rect.right > 0 && getComputedStyle(element).visibility === 'visible';
+}
+Object.defineProperty(window, 'benchSnapshot', {value: () => ({
+    seed, scenario, nonce, stage, now_ms:clock(), start_delay_ms:startDelay, final_delay_ms:finalDelay,
+    start_visible:visible('start'), next_visible:visible('next'), ready_visible:visible('ready'),
+    spinning:visible('spinner') && getComputedStyle(byId('spinner')).animationName === 'spin',
+    first_visible:visible('first'), second_visible:visible('second'),
+    first_empty:byId('first').value === '', second_empty:byId('second').value === '',
+    second_matches:byId('second').value === 'Пример', overflow,
+    events:events.map(event => ({...event}))
+})});
+</script>
+</body>
+</html>

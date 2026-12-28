@@ -1,3 +1,4 @@
+from threading import Lock
 from time import perf_counter, time
 from typing import Literal
 from uuid import uuid4
@@ -21,12 +22,13 @@ class FeedQuery(BaseModel):
 
 class LatestReply:
     def __init__(self):
+        self.lock = Lock()
         self.body = None
         self.headers = {}
+        self.available = None
 
-    def publish(self, path, status, mime, body, started):
-        self.body = body
-        self.headers = {
+    def publish(self, path, status, mime, body, started, *, available=None):
+        headers = {
             "Content-Type": mime,
             "X-Reply-Id": uuid4().hex,
             "X-Reply-Path": path,
@@ -34,15 +36,24 @@ class LatestReply:
             "X-Reply-Time": str(round(time() * 1000)),
             "X-Reply-Ms": str(round((perf_counter() - started) * 1000, 1)),
         }
+        with self.lock:
+            self.available = available
+            self.body = body
+            self.headers = headers
 
     def read(self, after):
-        if not self.headers:
+        with self.lock:
+            if self.available is not None and not self.available():
+                self.body = self.available = None
+                self.headers = {}
+            headers, body = self.headers, self.body
+        if not headers:
             return Response(status_code=204)
-        if self.body is None:
+        if body is None:
             return Response(status_code=413)
-        if after == self.headers["X-Reply-Id"]:
+        if after == headers["X-Reply-Id"]:
             return Response(status_code=204, headers={"X-Reply-Id": after})
-        return Response(self.body, headers=self.headers)
+        return Response(body, headers=headers)
 
 
 def browser_reply(browser):
@@ -86,7 +97,8 @@ class CaptureReplies:
                         chunks.append(part)
                     if not message.get("more_body"):
                         body = b"".join(chunks) if size <= MAX_REPLY else None
-                        reply.publish(path, status, mime, body, started)
+                        reply.publish(path, status, mime, body, started,
+                                      available=getattr(request.state, "frame_available", None))
             await send(message)
 
         await self.app(scope, receive, capture)

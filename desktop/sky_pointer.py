@@ -9,20 +9,24 @@ from PIL import Image
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from .quick import Step, elapsed
+from .sky_frame_access import page_frames, window_frames
 from .sky_metrics import check_cursor, mark
 from .vision import verify_scene
 from .win_ui import (
-    NativeInput, InputSent, automation, bounds, cursor, foreground, guard, require, title, uia, user, wait_for,
+    NativeInput, InputSent, automation, bounds, cursor, foreground, guard, require, resolve_overlay, title, uia, user, wait_for,
 )
 
 
 PROMPT = """Управляй одним окном. Выбери app из apps, учитывая previous_app и опечатки.
 Верни только JSON {"action":"point","app":"имя.exe","targets":["the green button labeled 'Run'"]}.
 Составь сразу весь план targets. Для клика укажи строку с визуальным описанием цели на английском.
+Различай номер на самом элементе и позицию на экране. Если названы номера целей, в том числе словами при диктовке, передай их как цифровые подписи (labeled '7'). Порядковые слова о расположении сохраняй как позиции. Текст для ввода не преобразуй.
+Если пользователь явно назвал, что должно появиться после клика, вместо строки используй {"action":"click","target":"Click the button labeled 'Run'","appears":"точная ожидаемая надпись"}. Так можно дождаться следующей кнопки перед следующим кликом. Не выдумывай надпись. Для отправки и поиска используй только submit и select.
 Для ввода в поле укажи объект {"action":"fill","target":"описание поля на английском","text":"точный текст"}.
 Для поиска и выбора человека или объекта используй один объект {"action":"select","target":"the search field","text":"поисковый запрос","variants":["вариант имени"]}. Не добавляй отдельный клик по результату.
 Запрос — имя в именительном падеже, при наличии фамилии используй фамилию. Для уменьшительного имени включи полную форму в variants. Не выдумывай фамилии. Ссылку на уже открытый чат обозначь select с text="@current".
 Для отправки последним шагом укажи {"action":"submit","target":"the send button"}. Для сообщения нужны select, fill и submit, для черновика только select и fill. Текст сообщения не включает имя получателя или команду.
+«Спроси перед отправкой» — настройка подтверждения пользователя, её выполняет Tabrin. Включай submit для запрошенной отправки. Для «не отправляй» и «только черновик» исключи submit.
 Для остальных полей достаточно fill. Соблюдай указанный порядок. Пропускай запрещённые пользователем действия. Надписи сохраняй дословно. Не передавай координаты, id или команды.
 Если нужно только показать приложение, action=focus. Для запуска нового браузера action=browser без app.
 Если нельзя выбрать окно, action=unknown. Вне point опускай targets."""
@@ -46,11 +50,24 @@ class InputStep(BaseModel):
         return self
 
 
+class CheckedClick(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    action: Literal["click"]
+    target: str = Field(min_length=1, max_length=180)
+    appears: str = Field(min_length=1, max_length=180)
+
+    @model_validator(mode="after")
+    def check_fields(self):
+        if not self.target.isprintable() or not self.appears.isprintable():
+            raise ValueError("Недопустимый текст проверки")
+        return self
+
+
 class PointerPlan(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
     action: Literal["point", "focus", "browser", "unknown"]
     app: str = Field(default="", max_length=80)
-    targets: list[str | InputStep] = Field(default_factory=list, max_length=12)
+    targets: list[str | InputStep | CheckedClick] = Field(default_factory=list, max_length=12)
 
     @model_validator(mode="after")
     def targets_match(self):
@@ -86,7 +103,7 @@ def check_empty_edit(field, x, y):
 def target_at_point(window, x, y, filling):
     from .sky_direct import is_submit
 
-    element = automation.ElementFromPoint(uia.tagPOINT(x, y))
+    element = resolve_overlay(automation.ElementFromPoint(uia.tagPOINT(x, y)), window.hwnd, x, y)
     walker = automation.RawViewWalker
     edit = None
     submit_label = False
@@ -168,7 +185,7 @@ def stream_prediction(vision, image, target, fps, pixel, started):
         box, fresh = pixel.window.capture()
         require(box == pixel.box and fresh.size == image.size, "Границы окна изменились")
         check()
-        mark("frame")
+        mark("capture")
         timestamps[id(fresh)] = ref(fresh), captured_at
         return fresh
 
@@ -192,18 +209,22 @@ def point(window, vision, target, valid, text=None):
     dpi = user.GetDpiForWindow(window.hwnd) if streaming else None
     captured_at = perf_counter()
     box, image = window.capture()
-    mark("frame")
+    mark("capture")
     capture_ms = elapsed(started)
     pixel = PixelTarget(window, box, mouse, valid, dpi)
     metrics = {}
-    if streaming:
-        position, image, captured_at = stream_prediction(vision, image, target, fps, pixel, captured_at)
-        timing = vision.dexter.timing
-        fields = ("fps_limit", "sdk_observations", "press_frame_id", "press_frame_number")
-        metrics = {key: value for key, value in timing.items() if key.startswith("stream_") or key in fields}
-        metrics["stream_reaimed"] = "discarded_prediction" in timing
-    else:
-        position = predict(vision, image, target, valid)
+    with window_frames(window, box, valid, captured_at) as access:
+        if streaming:
+            position, image, captured_at = stream_prediction(vision, image, target, fps, pixel, captured_at)
+            timing = vision.dexter.timing
+            fields = ("fps_limit", "sdk_observations", "press_frame_id", "press_frame_number")
+            metrics = {key: value for key, value in timing.items() if key.startswith("stream_") or key in fields}
+            metrics["stream_reaimed"] = "discarded_prediction" in timing
+        else:
+            position = predict(vision, image, target, valid)
+        require(access is None or access.available(), "Изменились условия захвата окна")
+        if access is not None:
+            pixel.valid = access.available
     with NativeInput() as native:
         verify_scene(window, box, image, position, mouse)
         x, y = box[0] + position[0], box[1] + position[1]
@@ -211,13 +232,14 @@ def point(window, vision, target, valid, text=None):
         if streaming:
             require(pixel.active(), "Курсор был перемещён или управление остановлено")
             metrics["decision_age_ms"] = elapsed(captured_at)
+        require(access is None or access.available(), "Изменились условия захвата окна")
         native.click(pixel, x, y)
         if text is not None:
             from .sky_controls import type_text, value_of
 
             def focused_field():
                 window.verify()
-                require(valid(), "Управление остановлено")
+                require(valid() and (access is None or access.available()), "Управление остановлено")
                 field = automation.GetFocusedElement()
                 if not field or tuple(field.GetRuntimeId()) != pixel.edit_id:
                     return None
@@ -242,10 +264,11 @@ def fill(window, vision, step, valid):
 async def browser_click(page, worker, vision, target, valid):
     started = perf_counter()
     image = Image.open(BytesIO(await page.screenshot())).convert("RGB")
-    mark("frame")
+    mark("capture")
     capture_ms = elapsed(started)
-    position = await worker(predict, vision, image, target, valid)
-    require(valid(), "Задача остановлена")
+    with page_frames(page, image.size, valid, started) as access:
+        position = await worker(predict, vision, image, target, valid)
+    require(access.available(), "Задача остановлена")
     mark("input_started")
     await page.mouse.click(*position)
     mark("input")

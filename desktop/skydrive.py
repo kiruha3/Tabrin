@@ -7,7 +7,9 @@ from typing import Literal
 from uuid import uuid4
 
 import httpx
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, ValidationError, model_validator
+
+from files import FILE_ID
 
 from .quick import Plan, elapsed
 from . import sky_metrics, sky_provider, sky_queue
@@ -31,37 +33,61 @@ class Task(BaseModel):
     model: str = Field(default=DEFAULT, pattern=MODEL_ID)
     planning: Literal["batch", "stream"] = "batch"
     pointer: Literal["locate", "gesture"] = "locate"
+    confirmation: Literal["auto", "ask", "panel"] = "panel"
     stream_fps: int = Field(default=0, ge=0, le=15, strict=True)
     target_count: Literal[4, 6, 8, 12] | None = None
+    target_radius: Literal[28, 36, 66] | None = None
     seed: int | None = Field(default=None, ge=0, le=2147483647, strict=True)
     mode: Literal["batch", "single"] = "batch"
-    scene: Literal["auto", "buttons", "stream", "window", "browser", "canvas", "moving", "slider", "path"] = "buttons"
+    scene: Literal["auto", "buttons", "stream", "window", "browser", "canvas", "moving", "slider", "path", "journey"] = "buttons"
     hwnd: int | None = Field(default=None, gt=0, le=0xFFFFFFFF)
     previous_app: str | None = Field(default=None, max_length=80)
     surface: Literal["windows", "browser"] = "windows"
     engine: Literal["uia", "dexter", "direct"] = "uia"
+    file_id: str | None = Field(default=None, pattern=FILE_ID)
+    file_sha256: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
+    file_target: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
+    _files: tuple = PrivateAttr(default=())
+    _uploads: object = PrivateAttr(default=None)
 
     @model_validator(mode="after")
     def check_target(self):
+        attachment = self.file_id, self.file_sha256, self.file_target
+        if any(attachment) and (not all(attachment) or self.scene != "window" or self.engine == "direct"):
+            raise ValueError("Для вложения выберите окно с формой и режим с UIA")
+        if self.confirmation == "auto":
+            from .sky_confirm import requests_review
+
+            if requests_review(self.goal):
+                self.confirmation = "ask"
         if (self.scene == "window") != bool(self.hwnd):
             raise ValueError("Укажите одно окно")
-        if self.surface == "browser" and self.scene not in ("canvas", "moving"):
+        if self.surface == "browser" and self.scene not in ("canvas", "moving", "journey"):
             raise ValueError("Для этого режима требуется окно Windows")
+        if self.scene == "journey":
+            from .bench_skydrive import GOALS
+
+            if self.goal != GOALS["journey"] or self.mode != "batch":
+                raise ValueError("Для маршрута используйте цель стенда и пошаговый выбор переходов")
         if self.scene == "moving":
             self.seed = None
             self.target_count = self.target_count or 8
+            self.target_radius = self.target_radius or 28
+        elif self.target_radius is not None:
+            raise ValueError("Радиус доступен для движущихся кнопок")
         elif self.target_count is not None:
             raise ValueError("Количество целей доступно для движущихся кнопок")
-        if self.scene in ("canvas", "moving"):
+        if self.scene in ("canvas", "moving", "journey"):
             self.engine = "direct"
         if self.scene in ("slider", "path"):
             self.engine = "direct"
             self.pointer = "gesture"
-        if self.pointer == "gesture" and (self.surface != "windows" or self.engine != "direct"
+        if self.pointer == "gesture" and (self.engine != "direct"
                                           or self.scene not in ("auto", "window", "buttons", "canvas", "moving", "slider", "path")):
             raise ValueError("Для жестов Dexter нужен прямой ввод в окне Windows")
-        if self.stream_fps and (self.engine != "direct" or self.scene not in ("auto", "window")):
-            raise ValueError("Поток кадров поддерживается для прямого наведения в окне")
+        moving_gestures = self.scene == "moving" and self.pointer == "gesture"
+        if self.stream_fps and (self.engine != "direct" or not (moving_gestures or self.scene in ("auto", "window"))):
+            raise ValueError("Выберите прямое наведение в окне или жесты на движущихся кнопках")
         if self.planning == "stream" and (self.engine != "direct" or self.scene not in ("window", "auto", "buttons", "canvas", "moving")):
             raise ValueError("Потоковый план поддерживается только в прямом режиме")
         if self.provider == "dream" and not self.model.startswith("gpt-"):
@@ -77,6 +103,8 @@ class Decision(BaseModel):
 def connection(provider):
     if provider == "ollama":
         return LOCAL, {}
+    if provider != "dream":
+        raise RuntimeError("Провайдер не поддерживается")
     key = os.getenv("DREAM_API_KEY") or os.getenv("DREAMAGENT_API_KEY")
     if not key:
         raise RuntimeError("Укажите DREAM_API_KEY или DREAMAGENT_API_KEY для DreamAgent")
@@ -254,14 +282,14 @@ async def open_browser(chromium, task, report, valid, planned=False):
 
 
 def prepare_window(hwnd):
-    from .win_ui import automation, foreground, require, user
+    from .win_ui import automation, foreground, require, user, wait_for
     from .window import Window
 
     width = min(1390, user.GetSystemMetrics(0)-24)
     height = min(940, user.GetSystemMetrics(1)-80)
     require(user.SetWindowPos(hwnd, 0, 12, 12, width, height, 0x0040), "Окно стенда недоступно")
     automation.ElementFromHandle(hwnd).SetFocus()
-    require(foreground() == hwnd, "Нет фокуса стенда")
+    wait_for(lambda: foreground() == hwnd, "Нет фокуса стенда", .8)
     return Window(hwnd)
 
 
@@ -322,6 +350,9 @@ async def run_window(task, report, worker, chromium, valid, route, choice, resum
     start = perf_counter()
     window = await worker(activate, choice, valid)
     mark("window_ready")
+    progress = sky_metrics.current.get()
+    if progress and progress.progress:
+        progress.progress.selected_app = choice[0]
     report["steps"].append(dict(action="focus", label=choice[0], ms=elapsed(start), verified=True))
     if route.action == "focus":
         mark("input")
@@ -381,12 +412,19 @@ async def session(task, report, worker, chromium, origin, valid, resume=None):
         return
     if task.scene in ("auto", "window"):
         started = perf_counter()
+        if task.file_id and not resume:
+            from .sky_attachment import uploaded
+
+            require(task._uploads is not None, "Нет доступа к загрузкам")
+            task._files = await worker(uploaded, task._uploads, task)
+            require(valid(), "Задача остановлена")
         await route_window(task, report, worker, chromium, valid, resume)
         report["execution_ms"] = elapsed(started)
         return
     browser = None
     page = None
     vision = Vision()
+    vision.stream_fps = task.stream_fps
     try:
         window = None
         report["surface"] = task.surface
@@ -399,9 +437,16 @@ async def session(task, report, worker, chromium, origin, valid, resume=None):
             page = await browser.new_page(no_viewport=True)
         page.set_default_timeout(4000)
         seed = "" if task.seed is None else f"&seed={task.seed}"
-        count = f"&count={task.target_count}" if task.scene == "moving" else ""
-        await page.goto(f"{origin}/desktop/bench?mode={task.scene}{seed}{count}")
+        moving_options = f"&count={task.target_count}&radius={task.target_radius}" if task.scene == "moving" else ""
+        bench_path = "journey" if task.scene == "journey" else "bench"
+        bench_url = f"{origin}/desktop/{bench_path}?mode={task.scene}{seed}{moving_options}"
+        await page.goto(bench_url)
         await page.locator("#field[data-result]").wait_for()
+        surface = None
+        if task.surface == "browser" and task.pointer == "gesture":
+            from .sky_page_gesture import BenchSurface
+
+            surface = await BenchSurface.pin(page, task.scene, bench_url)
         if task.surface == "windows":
             await asyncio.sleep(.25)
             found = [w["hwnd"] for w in await worker(windows) if w["hwnd"] not in before
@@ -417,18 +462,41 @@ async def session(task, report, worker, chromium, origin, valid, resume=None):
             return await worker(window_state, window, task)
 
         async def read_bench():
-            return json.loads(await page.locator("#field").get_attribute("data-result"))
+            data = json.loads(await page.locator("#field").get_attribute("data-result"))
+            mark("bench_received")
+            if task.scene == "moving":
+                require(data.get("diameter_px") == 2 * task.target_radius,
+                        "Поле слишком мало для выбранного радиуса. Увеличьте окно или уменьшите радиус")
+            return data
 
         async def execute(step):
             if task.scene == "stream":
                 await page.keyboard.press("r")
             return await worker(window.execute, [step], valid, vision)
 
+        if task.scene == "journey":
+            from .sky_navigation import journey, verify_journey
+
+            run_id = await page.locator("#field").get_attribute("data-run")
+            require(run_id, "Нет номера прогона")
+            try:
+                await journey(task, report, worker, window, page, vision, valid)
+            finally:
+                report["execution_ms"] = elapsed(started)
+                if valid():
+                    report["field"] = await read_bench()
+            require(valid(), "Задача остановлена")
+            verify_journey(report, report["field"], run_id)
+            return
         if task.scene in ("slider", "path"):
             from .sky_gesture import perform as perform_gesture
 
             mark("step")
-            report["steps"].append(await worker(perform_gesture, window, vision, task.goal, valid))
+            try:
+                report["steps"].append(await worker(perform_gesture, window, vision, task.goal, valid))
+            finally:
+                if valid():
+                    report["field"] = await read_bench()
         elif task.engine == "direct" and task.scene in ("buttons", "canvas", "moving"):
             from .sky_pointer import perform
 
@@ -449,12 +517,23 @@ async def session(task, report, worker, chromium, origin, valid, resume=None):
                     try:
                         if task.pointer == "gesture":
                             mark("step")
-                            report["steps"].append(await worker(perform_target, task, window, vision, item, active))
+                            if surface is not None:
+                                from .sky_page_gesture import click
+
+                                step = await click(surface, len(report["steps"]), worker, vision, item, active)
+                            else:
+                                step = await worker(perform_target, task, window, vision, item, active)
+                            report["steps"].append(step)
                         else:
                             await perform([item], window, report, worker, vision, active, bench_page=page)
                     finally:
-                        if moving and active():
+                        if (moving or surface is not None) and active():
                             report["field"] = await read_bench()
+                    if surface is not None:
+                        require(active(), "Задача остановлена")
+                        await surface.check(len(report["steps"]))
+                        if not moving:
+                            require(report["field"].get("ok") is not False, "Стенд зарегистрировал промах")
                     if moving:
                         require(active(), "Задача остановлена")
                         field = report["field"]
@@ -475,6 +554,8 @@ async def session(task, report, worker, chromium, origin, valid, resume=None):
         else:
             await drive(task, report, observe, execute, valid)
         if page:
+            if surface is not None:
+                await surface.check(len(report["steps"]))
             field = await read_bench()
             report["field"] = field
             if task.scene == "moving":
@@ -510,6 +591,9 @@ async def run(task, worker, chromium, origin, disconnected, resume=None):
                   engine="dexter" if task.scene == "stream" else task.engine, calls=[], steps=[])
     if task.scene == "moving":
         report["target_count"] = task.target_count
+        report["target_radius"] = task.target_radius
+        if task.pointer == "gesture":
+            report["stream_fps"] = task.stream_fps
     stopped.clear()
     cancelled = False
 
@@ -537,7 +621,7 @@ async def run(task, worker, chromium, origin, disconnected, resume=None):
         await job
         if not valid():
             raise RuntimeError("Задача остановлена. Проверьте последнее действие")
-        report["ok"] = report["field"]["ok"] if report.get("completed") else True
+        report["ok"] = report["field"]["ok"] if report.get("completed") else not report.get("error")
     except asyncio.CancelledError:
         if not stopped.is_set():
             raise
@@ -558,7 +642,7 @@ async def run(task, worker, chromium, origin, disconnected, resume=None):
     if report.get("error"):
         report.pop("completed", None)
     if not report["ok"] and not report.get("completed") and not report.get("clarify") and ("input" in timeline.first or "input_started" in timeline.first):
-        report.update(input_sent=True, verified=False, input_status="unknown")
+        report.update(input_sent=True, verified=False, input_status="unknown", effect="unknown")
     if stopped.is_set():
         from .sky_agent import pending
         for key in ("reply_to", "review"):
@@ -571,5 +655,7 @@ async def run(task, worker, chromium, origin, disconnected, resume=None):
     report["llm_ms"] = round(sum(call["ms"] for call in report["calls"]), 1)
     tokens = [call["tokens"] for call in report["calls"]]
     report["tokens"] = sum(tokens) if tokens and all(isinstance(n, int) for n in tokens) else None
+    if report.get("error_code") == "stopped":
+        timeline.mark("stop")
     timeline.finish(report)
     return report

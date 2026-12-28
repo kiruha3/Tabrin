@@ -64,7 +64,7 @@ def choose(route, available, pinned):
     return choices[0]
 
 
-def activate(choice, valid):
+def activate(choice, valid, *, allow_focus_fallback=True):
     app, hwnd, expected = choice
     guard()
     require(valid(), "Задача остановлена")
@@ -73,8 +73,9 @@ def activate(choice, valid):
     require(window.pid == expected and window.info["app"].casefold() == app, "Окно изменилось во время выбора")
     window.verify(active=False)
     if foreground() != hwnd:
+        require(valid(), "Задача остановлена")
         user.SetForegroundWindow(hwnd)
-    if foreground() != hwnd and valid():
+    if allow_focus_fallback and foreground() != hwnd and valid():
         window.root.SetFocus()
     wait_for(lambda: not valid() or foreground() == hwnd, "Верните выбранное окно на передний план", 1.5)
     require(valid(), "Задача остановлена")

@@ -6,21 +6,23 @@ from contextvars import copy_context
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from time import monotonic, time
+from time import monotonic, perf_counter, time
 
-from fastapi import HTTPException, Request
+from fastapi import HTTPException, Request, WebSocket
 from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, ConfigDict, Field
 
 import app as tabrin
 from .feed import CaptureReplies, FeedQuery, LatestReply, browser_reply
 from .quick import Plan, run_browser
-from . import skydrive, sky_provider
+from . import skydrive, sky_provider, sky_progress
 from .sky_agent import Answer, Approval, pending, take
+from .sky_speech import LocalSpeech
 
 
 app = tabrin.app
 original_lifespan = app.router.lifespan_context
+speech = LocalSpeech()
 
 
 @asynccontextmanager
@@ -28,8 +30,10 @@ async def desktop_lifespan(application):
     async with original_lifespan(application) as state:
         await sky_provider.startup()
         try:
+            await speech.start()
             yield state
         finally:
+            speech.engine = None
             await sky_provider.shutdown()
 
 
@@ -142,9 +146,26 @@ async def sky_panel(request: Request):
         media_type="text/javascript" if script else "text/html",
         headers={
             "X-Frame-Options": "DENY",
-            "Content-Security-Policy": "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'",
+            "Content-Security-Policy": "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; connect-src 'self'; img-src data:; frame-ancestors 'none'",
         },
     )
+
+
+@app.get("/sky_voice_local.js")
+@app.get("/sky_audio_worklet.js")
+async def speech_script(request: Request):
+    name = "sky_voice_local.js" if request.url.path == "/sky_voice_local.js" else "sky_audio_worklet.js"
+    return FileResponse(Path(__file__).with_name(name), media_type="text/javascript")
+
+
+@app.get("/api/skydrive/speech")
+async def speech_status():
+    return {"available": speech.engine is not None}
+
+
+@app.websocket("/api/skydrive/speech")
+async def speech_session(socket: WebSocket):
+    await speech.listen(socket, tabrin.BASE_URL)
 
 
 @app.post("/api/skydrive/models")
@@ -158,27 +179,112 @@ async def sky_models(request: Request, provider: str = "dream"):
         raise HTTPException(503, str(error)) from None
 
 
+@app.post("/api/skydrive/progress")
+async def sky_status(request: Request, cursor: sky_progress.Cursor, response: Response):
+    protect(request)
+    response.headers["Cache-Control"] = "no-store"
+    session = sky_progress.sessions.get(sky_progress.run_key(request))
+    if not session:
+        raise HTTPException(404, "Запуск не найден")
+    return await session.read(cursor.after)
+
+
+class FileTarget(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    hwnd: int = Field(gt=0, le=0xFFFFFFFF, strict=True)
+    label: str = Field(min_length=1, max_length=220)
+
+
+@app.post("/api/skydrive/file-target")
+async def file_target(request: Request, target: FileTarget):
+    protect(request)
+    from .sky_attachment import bind_target
+
+    try:
+        return {"key": await worker(bind_target, target.hwnd, target.label)}
+    except Exception:
+        raise HTTPException(409, "Выберите заново окно с одной открытой формой") from None
+
+
 @app.post("/api/skydrive/run")
 async def sky_run(request: Request, task: skydrive.Task | Approval | Answer):
     protect(request)
     if grant is not None or "desktop" in locks:
         raise HTTPException(409, "Управление Windows уже занято")
     resume = None
-    if isinstance(task, (Approval, Answer)):
+    continuation = isinstance(task, (Approval, Answer))
+    entry = pending.get(task.token) if continuation else None
+    if continuation and not entry:
+        raise HTTPException(409, "Ответ уже использован или истёк")
+    progress = sky_progress.begin(request, entry)
+    if continuation:
         try:
             resume = take(task.token, task.answer if isinstance(task, Answer) else None)
         except RuntimeError as error:
+            if progress:
+                progress.finish("cancelled")
             raise HTTPException(409, str(error)) from None
         if isinstance(task, Approval) and not task.approve:
-            return {"cancelled": True}
+            if progress:
+                progress.finish("cancelled")
+            return sky_progress.cancellation(resume)
         task = resume.task
+    if not continuation:
+        for older in pending.values():
+            previous = getattr(older.timeline, "progress", None)
+            if previous:
+                previous.finish("cancelled")
+        pending.clear()
+    progress_token = sky_progress.active.set(progress)
+    state = "cancelled"
     locks.update(("desktop", "skydrive"))
     try:
-        return await skydrive.run(task, worker, app.state.chromium, tabrin.BASE_URL, request.is_disconnected, resume)
+        from . import sky_confirm
+        from .win_ui import stopped, user
+
+        if not continuation and task.file_id:
+            task._uploads = app.state.browser.files_root / "uploads"
+        while True:
+            result = await skydrive.run(task, worker, app.state.chromium, tabrin.BASE_URL, request.is_disconnected, resume)
+            if task.confirmation != "ask" or not result.get("review"):
+                if result.get("review") or result.get("reply_to"):
+                    state = "waiting"
+                elif result.get("error_code") != "stopped":
+                    state = "finished"
+                return result
+            review = result["review"]
+            token = review["token"]
+            entry = pending.get(token)
+
+            def active_review():
+                return (pending.get(token) is entry and not stopped.is_set()
+                        and not user.GetAsyncKeyState(0x1B) & 0x8000)
+
+            if entry is None:
+                return {"cancelled": True}
+            try:
+                if progress:
+                    progress.finish("waiting")
+                accepted = await sky_confirm.ask(review, entry.expires, active_review, request.is_disconnected)
+                if accepted is None and active_review():
+                    state = "waiting"
+                    return result
+                if not accepted or not active_review() or perf_counter() >= entry.expires:
+                    pending.pop(token, None)
+                    return sky_progress.cancellation(entry)
+                resume = take(token)
+                if progress:
+                    progress.start(request.headers.get("x-tabrin-preview") == "1")
+            except BaseException:
+                pending.pop(token, None)
+                raise
     finally:
         try:
             await worker(lambda: None)
         finally:
+            if progress:
+                progress.finish(state)
+            sky_progress.active.reset(progress_token)
             locks.difference_update(("desktop", "skydrive"))
 
 
@@ -190,7 +296,12 @@ class Discard(BaseModel):
 @app.post("/api/skydrive/discard")
 async def sky_discard(request: Request, task: Discard):
     protect(request)
-    pending.pop(task.token, None)
+    entry = pending.pop(task.token, None)
+    progress = getattr(getattr(entry, "timeline", None), "progress", None)
+    if progress:
+        progress.finish("cancelled")
+    if getattr(getattr(entry, "timeline", None), "end", None) is not None:
+        return {"ok": True, **sky_progress.cancellation(entry)}
     return {"ok": True}
 
 
@@ -198,6 +309,9 @@ async def sky_discard(request: Request, task: Discard):
 async def sky_stop(request: Request):
     protect(request)
     pending.clear()
+    for progress in sky_progress.sessions.values():
+        if progress.state in ("running", "waiting"):
+            progress.finish("cancelled")
     if "skydrive" in locks:
         from .win_ui import stopped
 
@@ -205,15 +319,21 @@ async def sky_stop(request: Request):
     return {"ok": True}
 
 
+@app.get("/desktop/journey")
 @app.get("/desktop/bench")
-async def bench():
+async def bench(request: Request):
     return FileResponse(
-        Path(__file__).with_name("bench.html"),
+        Path(__file__).with_name("journey.html" if request.url.path.endswith("/journey") else "bench.html"),
         headers={
             "X-Frame-Options": "DENY",
             "Content-Security-Policy": "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; frame-ancestors 'none'",
         },
     )
+
+
+@app.get("/desktop/journey.js")
+async def journey_script():
+    return FileResponse(Path(__file__).with_name("journey.js"), media_type="text/javascript")
 
 
 @app.get("/desktop/bench.js")
@@ -356,6 +476,18 @@ async def fill_password(request: Request):
         locks.discard("desktop")
 
 
+def capture_reply(current):
+    from .sky_frame_access import FrameAccess, WindowAccess
+
+    target = current["target"]
+    if "monitor" in target.info:
+        access = FrameAccess(None, lambda: active() is current and bool(target.lookup()))
+    else:
+        access = WindowAccess(target.hwnd, target.pid, target.client_box(), lambda: active() is current)
+    image = target.screenshot()
+    return image, access.available
+
+
 @app.get("/api/desktop/screenshot")
 async def screenshot(request: Request):
     current = authorize(request)
@@ -364,7 +496,7 @@ async def screenshot(request: Request):
     request.state.reply = current["reply"]
     locks.add("desktop")
     try:
-        image = await worker(current["target"].screenshot)
+        image, available = await worker(capture_reply, current)
     except Exception as e:
         message = (
             "Монитор недоступен. Подключите его заново"
@@ -376,6 +508,9 @@ async def screenshot(request: Request):
         locks.discard("desktop")
     if active() is not current:
         raise HTTPException(403, "Доступ отозван")
+    if not available():
+        raise HTTPException(409, "Изменились условия захвата")
+    request.state.frame_available = available
     return Response(image, media_type="image/png")
 
 

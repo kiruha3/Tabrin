@@ -1,10 +1,13 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from hashlib import sha256
+from time import perf_counter
 import re
 
 from comtypes import COMError
 
 from .quick import Step
+from .sky_date import date_fingerprint, date_state, set_date
+from .sky_frame_access import checked_control, window_frames
 from .sky_metrics import check_cursor, mark
 from .win_ui import Control, Input, InputSent, Keyboard, NativeInput, automation, bounds, cursor, guard, require, title, uia, wait_for
 
@@ -19,9 +22,14 @@ class Item:
     state: str
     review: bool
     fingerprint: bytes = b""
+    date: bool = False
 
     def summary(self, number):
-        return [number, self.role, self.public, self.state]
+        return [number, "date" if self.date else self.role, self.public, self.state]
+
+    def filled(self, text):
+        digest = date_fingerprint(text) if self.date else self.fingerprint
+        return replace(self, state="occupied", fingerprint=digest)
 
 
 def middle(rect):
@@ -39,7 +47,22 @@ def fingerprint(value):
     return sha256(value.encode("utf-8")).digest()
 
 
-def item(element, role, label, public=None, review=False, replaceable=None):
+def form_state(element, role):
+    prop = element.GetCurrentPropertyValue
+    if role == "combobox":
+        if not prop(uia.UIA_IsExpandCollapsePatternAvailablePropertyId):
+            return "", b""
+        state = {0: "collapsed", 1: "expanded"}.get(prop(uia.UIA_ExpandCollapseExpandCollapseStatePropertyId), "")
+        if state and prop(uia.UIA_IsValuePatternAvailablePropertyId):
+            return state, fingerprint(value_of(element).CurrentValue)
+    if role == "radio" and prop(uia.UIA_IsSelectionItemPatternAvailablePropertyId):
+        return ("checked" if prop(uia.UIA_SelectionItemIsSelectedPropertyId) else "unchecked"), b""
+    if role == "checkbox" and prop(uia.UIA_IsTogglePatternAvailablePropertyId):
+        return {0: "unchecked", 1: "checked"}.get(prop(uia.UIA_ToggleToggleStatePropertyId), ""), b""
+    return "", b""
+
+
+def item(element, role, label, public=None, review=False, replaceable=None, *, remember_text=False):
     if not label or element.CurrentIsPassword or not element.CurrentIsEnabled or element.CurrentIsOffscreen:
         return None
     state, digest = "", b""
@@ -50,8 +73,13 @@ def item(element, role, label, public=None, review=False, replaceable=None):
                 return None
             current = value.CurrentValue
             state = (replaceable or "occupied") if current else "empty"
-            if replaceable and current:
+            if (replaceable or remember_text) and current:
                 digest = fingerprint(current)
+        except (COMError, RuntimeError):
+            return None
+    elif role in ("combobox", "radio", "checkbox"):
+        try:
+            state, digest = form_state(element, role)
         except (COMError, RuntimeError):
             return None
     if role != "textbox" and re.search(
@@ -64,24 +92,133 @@ def item(element, role, label, public=None, review=False, replaceable=None):
                 public if public is not None else label, state, review, digest)
 
 
-def standard(window):
+def adjacent_label(elements, index, documents):
+    if index + 1 >= len(elements) or not documents:
+        return ""
+    control, _ = elements[index]
+    label, info = elements[index + 1]
+    if info["role"] != "text" or label.CurrentIsPassword or label.CurrentIsOffscreen:
+        return ""
+    left, top, right, bottom = bounds(control)
+    x, y, end, base = bounds(label)
+    if not (0 <= x - right <= bottom - top and y <= (top + bottom) // 2 < base):
+        return ""
+    if not any(l <= left < right <= end <= r and t <= min(top, y) < max(bottom, base) <= b
+               for l, t, r, b in documents):
+        return ""
+    return info["name"].strip()
+
+
+def file_field(element):
+    try:
+        if (element.CurrentFrameworkId != "Chrome" or element.CurrentIsPassword
+                or not element.GetCurrentPropertyValue(uia.UIA_IsValuePatternAvailablePropertyId)
+                or not element.GetCurrentPropertyValue(uia.UIA_IsInvokePatternAvailablePropertyId)):
+            return None
+        pattern = value_of(element)
+        name, value = element.CurrentName, pattern.CurrentValue
+        if not pattern.CurrentIsReadOnly or not value or not name.endswith(": " + value):
+            return None
+        label = name[:-len(value)-2].strip()
+        if not label or len(label) > 80 or "\n" in label:
+            return None
+        state = "empty" if value.casefold() in ("не выбран ни один файл", "no file chosen", "no file selected") else "occupied"
+        entry = item(element, "file", label)
+        return replace(entry, state=state, fingerprint=fingerprint(value)) if entry else None
+    except (AttributeError, COMError, RuntimeError):
+        return None
+
+
+def standard(window, *, remember_text=False):
     roles = {"button", "textbox", "checkbox", "combobox", "link", "option", "tab", "menuitem", "radio", "treeitem"}
     elements = window.elements({}, 200)
     documents = [bounds(e) for e, d in elements if d["role"] == "document"]
-    for element, info in elements:
+    for index, (element, info) in enumerate(elements):
         name, role = info["name"].strip(), info["role"]
-        if not info["enabled"] or role not in roles or not 0 < len(name) <= 80 or "\n" in name:
+        if not info["enabled"] or role not in roles:
             continue
+        if not name and role in ("radio", "checkbox"):
+            name = adjacent_label(elements, index, documents)
         x, y = middle(bounds(element))
         if documents and not any(l <= x < r and t <= y < b for l, t, r, b in documents):
             continue
-        yield element, item(element, role, name)
+        if role == "button" and ": " in name:
+            try:
+                if element.CurrentFrameworkId == "Chrome":
+                    properties = element.CurrentAriaProperties
+                    if not isinstance(properties, str):
+                        continue
+                    if (re.search(r"(?:^|;)\s*readonly\s*=\s*true\s*(?:;|$)", properties, re.I)
+                            or element.GetCurrentPropertyValue(uia.UIA_IsValuePatternAvailablePropertyId)):
+                        field = file_field(element)
+                        if field and documents:
+                            yield element, field
+                        continue
+                    full_name = element.CurrentName
+                    if not isinstance(full_name, str) or full_name[:180].strip() != name:
+                        continue
+                    prefix = full_name.partition(": ")[0].strip()
+                    if prefix and len(prefix) <= 80 and "\n" not in full_name:
+                        button = item(element, role, full_name)
+                        if button:
+                            yield element, replace(button, label=prefix, public=prefix, fingerprint=fingerprint(full_name))
+                    continue
+            except (AttributeError, COMError, RuntimeError):
+                continue
+        if not 0 < len(name) <= 80 or "\n" in name:
+            continue
+        entry = item(element, role, name, remember_text=remember_text)
+        if entry and role == "textbox":
+            state = date_state(element)
+            if state is not None:
+                entry = replace(entry, date=True, state=state[0], fingerprint=state[1])
+        yield element, entry
 
 
 class Accessible:
     use_current = False
     terms = ()
     private = False
+    field_documents = None
+    expected_fields = ()
+    file_target = None
+    attachment = None
+
+    def remember_field(self, action, selected):
+        if action.action == "attach":
+            expected = replace(selected, state="occupied", fingerprint=fingerprint(action.text))
+        elif action.action == "select":
+            expected = replace(selected, fingerprint=fingerprint(action.text))
+        elif action.action == "fill" and selected and (selected.date or self.file_target):
+            expected = selected.filled(action.text)
+            if not selected.date:
+                expected = replace(expected, fingerprint=fingerprint(action.text))
+        elif action.action == "click" and selected and selected.state in ("checked", "unchecked"):
+            expected = replace(selected, state="checked" if selected.state == "unchecked" else "unchecked")
+        else:
+            return
+        self.expected_fields += (expected,)
+
+    def verify_fields(self, entries):
+        for expected in self.expected_fields:
+            matches = [e for e in entries if e.runtime == expected.runtime]
+            require(len(matches) == 1, "Не удалось подтвердить выбранное поле")
+            current = matches[0]
+            if expected.role == "combobox" and current.state in ("collapsed", "expanded"):
+                expected = replace(expected, state=current.state)
+            require(current == replace(expected, rect=current.rect),
+                    "Значение поля изменилось после выбора. Повторный ввод не выполнялся")
+
+    def documents(self, window):
+        return tuple(sorted(tuple(e.GetRuntimeId()) for e, _ in window.elements({"role": "document"}, 200)))
+
+    def check_documents(self, window):
+        if self.field_documents is not None:
+            require(self.documents(window) == self.field_documents, "Документ изменился. Выберите поле заново")
+            if self.file_target:
+                from .sky_attachment import target_key
+
+                require(target_key(window, self.field_documents) == self.file_target, "Выбранная форма изменилась")
 
     def current_name(self, window):
         return ""
@@ -96,10 +233,51 @@ class Accessible:
         return caption
 
     def items(self, window):
-        return standard(window)
+        return standard(window, remember_text=True) if self.file_target else standard(window)
+
+    def before_submit(self, window):
+        pass
+
+    def check_before_submit(self, window):
+        pass
+
+    def check_submission_state(self, window, button):
+        pass
 
     def after(self, window, action, selected, valid):
-        return action.action == "fill"
+        if action.action == "attach":
+            expected = replace(selected, state="occupied", fingerprint=fingerprint(action.text))
+
+            def attached():
+                entries = observe(window, valid, self)
+                self.check_documents(window)
+                self.verify_fields(entries)
+                matches = [e for e in entries if e.runtime == selected.runtime]
+                return len(matches) == 1 and matches[0] == replace(expected, rect=matches[0].rect)
+
+            try:
+                wait_for(attached, "Вложение не подтверждено", 2)
+                self.attachment.check()
+                require(valid(), "Управление остановлено")
+            except Exception:
+                raise InputSent("Не удалось подтвердить вложение в форме. Повтор отключён") from None
+            return True
+        if action.action == "click" and selected and selected.state in ("checked", "unchecked", "expanded", "collapsed"):
+            expected = {"checked": "unchecked", "unchecked": "checked", "expanded": "collapsed", "collapsed": "expanded"}
+            def updated():
+                require(valid(), "Управление остановлено")
+                self.check_documents(window)
+                entries = [e for e in observe(window, valid, self)
+                           if e.runtime == selected.runtime and e.role == selected.role and e.label == selected.label
+                           and e.public == selected.public and e.review == selected.review]
+                return len(entries) == 1 and entries[0].state == expected[selected.state]
+
+            try:
+                wait_for(updated, "Состояние элемента не подтверждено", 1.2)
+            except (COMError, RuntimeError):
+                raise InputSent("Состояние элемента не подтверждено. Повторный клик не выполнялся") from None
+            return True
+        return action.action in ("fill", "select")
 
 
 class PrivateWebView(Accessible):
@@ -123,7 +301,7 @@ class PrivateWebView(Accessible):
             if role == "textbox" and name.casefold() in ("поиск", "search"):
                 yield element, item(element, role, name, replaceable="search")
             elif role in ("tab", "button") and re.fullmatch(
-                "чаты|звонки|контакты|календарь|встречи|файлы|контакты|назад|chats|calls|contacts|calendar|files|back", name, re.I
+                "чаты|звонки|контакты|календарь|встречи|файлы|поиск|назад|chats|calls|contacts|calendar|files|search|back", name, re.I
             ):
                 yield element, item(element, role, name)
             elif query and role in ("option", "button"):
@@ -187,24 +365,33 @@ def observe(window, valid, source):
 
 
 def aim(window, valid, vision, action, selected, direct=False):
-    from .vision import verify_scene
+    point, metrics, _ = aim_with_access(window, valid, vision, action, selected, direct)
+    return point, metrics
+
+
+def aim_with_access(window, valid, vision, action, selected, direct):
+    from .vision import TargetChanged, verify_scene
 
     mouse = cursor()
     check_cursor(mouse)
+    captured_at = perf_counter()
     box, image = window.capture()
-    mark("frame")
     target = action.target or f'the {selected.role} "{selected.label}"'
     if selected.public != selected.label:
         target = f'the search result "{selected.label}"'
     left, top, right, bottom = selected.rect
     offset_x = offset_y = 0
     frame = image
-    if direct and not selected.review and selected.role in ("textbox", "option"):
+    if direct and not selected.review and selected.role in ("textbox", "option", "button"):
         offset_x = max(0, left - box[0] - 90)
         offset_y = max(0, top - box[1] - 80)
         frame = image.crop((offset_x, offset_y, min(image.width, right - box[0] + 90),
                             min(image.height, bottom - box[1] + 190)))
-    px, py = vision.predict(frame, Step(action="locate", target=target[:200], timeout_ms=8000), valid)
+    mark("capture")
+    area = (offset_x, offset_y, *frame.size) if frame is not image else None
+    with window_frames(window, box, valid, captured_at, area) as access:
+        px, py = vision.predict(frame, Step(action="locate", target=target[:200], timeout_ms=8000), valid)
+        require(access is None or access.available(), "Изменились условия захвата окна")
     point = px + offset_x, py + offset_y
     x, y = box[0] + point[0], box[1] + point[1]
     metrics = dict(source="dexter", prediction_ms=vision.dexter.timing["prediction_ms"])
@@ -213,8 +400,14 @@ def aim(window, valid, vision, action, selected, direct=False):
         metrics["source"] = "uia_fallback"
         x, y = middle(selected.rect)
         point = x-box[0], y-box[1]
-    verify_scene(window, box, image, point, mouse)
-    return (x, y), metrics
+    try:
+        verify_scene(window, box, image, point, mouse)
+    except TargetChanged:
+        require(cursor() == mouse, "Курсор был перемещён. Нажатие отменено")
+        require(access is None or access.available(), "Изменились условия захвата окна")
+        raise
+    require(access is None or access.available(), "Изменились условия захвата окна")
+    return (x, y), metrics, access
 
 
 def type_text(native, element, text):
@@ -231,18 +424,123 @@ def type_text(native, element, text):
 
 
 def execute(window, valid, source, action, selected, vision=None, expected_context=None, direct=False):
+    access = None
+
     def verify_context():
         window.verify()
-        require(valid(), "Управление остановлено")
+        if getattr(source, "field_documents", None) is not None:
+            source.check_documents(window)
+        require(valid() and (access is None or access.available()), "Управление остановлено")
         require(expected_context is None or source.context_key(title(window.hwnd)) == expected_context,
                 "Заголовок окна изменился. Действие отменено")
 
+    def verify_submit():
+        source.check_before_submit(window)
+        require(any(entry == selected for _, entry in controls(window, valid, source)), "Черновик или кнопка изменились")
+        source.check_submission_state(window, element)
+        require(tuple(element.GetRuntimeId()) == selected.runtime, "Кнопка отправки изменилась")
+        verify_context()
+
+    if action.action == "attach":
+        from .sky_attachment import document_key
+        from .sky_file_dialog import choose_file
+
+        attachment = source.attachment
+        require(type(source) is Accessible and source.file_target and source.field_documents
+                and attachment and attachment.path.name == action.text and selected.role == "file"
+                and not selected.review and selected.fingerprint != fingerprint(action.text),
+                "Нельзя подтвердить замену вложения")
+        mouse = cursor()
+
+        def verify_file():
+            attachment.check()
+            fields = [e for e, _ in window._read_elements({"role": "button"}, 200)
+                      if tuple(e.GetRuntimeId()) == selected.runtime]
+            require(len(fields) == 1 and file_field(fields[0]) == selected, "Поле вложения изменилось")
+            require(document_key(window) == source.file_target, "Выбранная форма изменилась")
+            require(valid() and mouse == cursor(), "Управление остановлено или курсор перемещён")
+
+        def open_picker():
+            pairs = controls(window, valid, source)
+            source.verify_fields([entry for _, entry in pairs])
+            matches = [control for control, entry in pairs if entry == selected]
+            require(len(matches) == 1, "Поле вложения изменилось")
+            field = matches[0]
+            invoke = field.GetCurrentPattern(uia.UIA_InvokePatternId).QueryInterface(uia.IUIAutomationInvokePattern)
+            control = Control.from_element(window.hwnd, field)
+            verify_context()
+            control.verify(*middle(selected.rect))
+            require(file_field(field) == selected, "Поле вложения изменилось")
+            window.verify()
+            require(cursor() == mouse and valid(), "Управление остановлено или курсор перемещён")
+            mark("input_started")
+            invoke.Invoke()
+            mark("input")
+
+        verify_context()
+        choose_file(window, valid, open_picker, attachment.path, verify_file)
+        return dict(source="uia_file")
+    require(not selected or selected.role != "file", "Для поля файла нужен выбор вложения")
+    if action.action == "select":
+        from .sky_select import select_option
+
+        source.check_documents(window)
+        return select_option(window, valid, source, selected, action.text, expected_context)
+    if action.action == "fill" and selected and selected.date:
+        source.check_documents(window)
+        return set_date(window, valid, source, selected, action.text, expected_context)
     if action.action == "scroll":
         result = window.execute([Step(action="scroll", pixels=action.pixels)], valid)
         require(result["ok"], result.get("error", "Прокрутка недоступна"))
         return
+    editor = source.private and selected.review and selected.role == "textbox" and action.action == "fill"
+    submit = source.private and selected.review and selected.role == "button" and action.action == "click"
+    if editor or submit:
+        verify_context()
+        matches = [(element, entry) for element, entry in controls(window, valid, source)
+                   if entry.review and entry.role == selected.role and entry.runtime == selected.runtime
+                   and entry.label == selected.label and entry.state == selected.state
+                   and entry.fingerprint == selected.fingerprint]
+        require(len(matches) == 1, "Получатель, поле или черновик изменились")
+        element, selected = matches[0]
+        if submit:
+            source.before_submit(window)
+        if submit and element.GetCurrentPropertyValue(uia.UIA_IsInvokePatternAvailablePropertyId):
+            invoke = element.GetCurrentPattern(uia.UIA_InvokePatternId).QueryInterface(uia.IUIAutomationInvokePattern)
+            verify_context()
+            require(element.CurrentIsEnabled and not element.CurrentIsOffscreen and not element.CurrentIsPassword
+                    and tuple(element.GetRuntimeId()) == selected.runtime, "Кнопка отправки изменилась")
+            with NativeInput():
+                verify_context()
+                verify_submit()
+                mark("input_started")
+                try:
+                    invoke.Invoke()
+                except COMError as error:
+                    raise InputSent("Не удалось проверить отправку. Не повторяйте действие") from error
+                mark("input")
+            return dict(source="uia_invoke")
+        if editor:
+            vision = None
     if vision:
-        (x, y), metrics = aim(window, valid, vision, action, selected, direct)
+        from .vision import TargetChanged
+
+        try:
+            (x, y), metrics, access = aim_with_access(window, valid, vision, action, selected, direct)
+        except TargetChanged:
+            if (source.private or selected.review or selected.role != "button" or action.action != "click"
+                    or expected_context is None):
+                raise
+            verify_context()
+            matches = [entry for entry in observe(window, valid, source)
+                       if entry.runtime == selected.runtime]
+            require(len(matches) == 1 and matches[0].rect != selected.rect
+                    and matches[0] == replace(selected, rect=matches[0].rect),
+                    "Не удалось подтвердить перемещение той же кнопки")
+            selected = matches[0]
+            verify_context()
+            (x, y), metrics, access = aim_with_access(window, valid, vision, action, selected, direct)
+            metrics["reaimed"] = True
     else:
         (x, y), metrics = middle(selected.rect), dict(source="uia")
     matches = [e for e, entry in controls(window, valid, source) if entry == selected]
@@ -253,17 +551,23 @@ def execute(window, valid, source, action, selected, vision=None, expected_conte
     with NativeInput() as native:
         verify_context()
         if action.action == "click":
-            native.click(control, x, y)
+            if submit:
+                verify_submit()
+            native.click(checked_control(control, access), x, y)
             return metrics
         require(action.action == "fill" and selected.role == "textbox" and selected.state in ("empty", "search", "draft"),
                 "Редактор недоступен")
         if vision:
-            native.click(control, x, y)
+            native.click(checked_control(control, access), x, y)
             wait_for(lambda: element.CurrentHasKeyboardFocus, "Поле не получило фокус", .8)
         else:
             element.SetFocus()
             wait_for(lambda: valid() and element.CurrentHasKeyboardFocus, "Поле не получило фокус", .8)
-            control.verify(x, y)
+            if not editor:
+                control.verify(x, y)
+            else:
+                require(tuple(automation.GetFocusedElement().GetRuntimeId()) == selected.runtime
+                        and not element.CurrentIsPassword, "Поле ввода изменилось")
         verify_context()
         if selected.fingerprint:
             field = value_of(element)
@@ -275,17 +579,26 @@ def execute(window, valid, source, action, selected, vision=None, expected_conte
             field.SetValue(action.text)
             mark("input")
         elif vision:
+            verify_context()
             type_text(native, element, action.text)
         else:
             native.fill_empty(control, action.text)
 
         def confirmed():
-            window.verify()
-            require(valid(), "Управление остановлено")
-            return value_of(element).CurrentValue.rstrip("\r\n") == action.text
+            verify_context()
+            current = element
+            if type(source) is Accessible:
+                matches = [e for e, entry in controls(window, valid, source)
+                           if entry.runtime == selected.runtime and entry.role == selected.role
+                           and entry.label == selected.label and entry.review == selected.review]
+                require(len(matches) == 1, "Поле изменилось после ввода")
+                current = matches[0]
+            verified = value_of(current).CurrentValue.rstrip("\r\n") == action.text
+            verify_context()
+            return verified
 
         try:
             wait_for(confirmed, "Текст не подтверждён. Проверьте ввод, повтор отключён", 1.2)
-        except RuntimeError as error:
+        except (RuntimeError, COMError) as error:
             raise InputSent(str(error)) from None
         return metrics

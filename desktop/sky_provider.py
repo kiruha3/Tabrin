@@ -40,13 +40,22 @@ class _Provider:
             await client.aclose()
 
 
+class _Pool:
+    def __init__(self):
+        self.current = {}
+        self.retired = set()
+
+
 async def startup():
-    _pools.setdefault(asyncio.get_running_loop(), {})
+    _pools.setdefault(asyncio.get_running_loop(), _Pool())
 
 
 async def shutdown():
-    pool = _pools.pop(asyncio.get_running_loop(), {})
-    await asyncio.gather(*(entry.close() for entry in pool.values()))
+    pool = _pools.pop(asyncio.get_running_loop(), None)
+    if pool is not None:
+        entries = pool.retired.union(pool.current.values())
+        pool.retired.clear()
+        await asyncio.gather(*(entry.close() for entry in entries))
 
 
 @asynccontextmanager
@@ -62,16 +71,21 @@ async def client_for(provider, timeout=22):
     from .skydrive import connection
 
     identity = _identity(*connection(provider))
-    previous = pool.get(provider)
+    previous = pool.current.get(provider)
     if previous is None or previous.identity != identity:
-        pool[provider] = _Provider(identity)
-    entry = pool[provider]
+        pool.current[provider] = _Provider(identity)
+        if previous is not None:
+            pool.retired.add(previous)
+    entry = pool.current[provider]
+    client = entry.client(timeout)
     entry.active += 1
     try:
-        if previous is not None and previous is not entry and not previous.active:
+        if previous in pool.retired and not previous.active:
+            pool.retired.remove(previous)
             await previous.close()
-        yield entry.client(timeout)
+        yield client
     finally:
         entry.active -= 1
-        if not entry.active and pool.get(provider) is not entry:
+        if not entry.active and entry in pool.retired:
+            pool.retired.remove(entry)
             await entry.close()

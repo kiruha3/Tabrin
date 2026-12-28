@@ -103,6 +103,27 @@ class VisualTests(unittest.TestCase):
         self.native.click.assert_called_once_with(make.return_value, 100, 70)
         self.assertTrue(all(call.kwargs == {"area": step.area} for call in self.window.capture.call_args_list))
 
+    def test_visual_click_checks_original_access_after_scene_verification(self):
+        from .sky_frame_access import FrameAccess, bind
+
+        self.window.client_box.return_value = self.window.capture.return_value[0]
+        for stream in (False, True):
+            step = Step(action="visual_click", target="dot", stream=stream, expect={"name": "OK"})
+            access = FrameAccess(None, lambda: True)
+            point = (100, 70)
+            prediction = (point, scene()) if stream else point
+            with (
+                self.subTest(stream=stream),
+                patch("desktop.vision.guard"), patch("desktop.vision.foreground", return_value=23),
+                patch("desktop.vision.automation"), patch("desktop.vision.Control.from_element"),
+                patch("desktop.sky_frame_access.window_frames", return_value=bind(access, 0)),
+                patch.object(self.vision, "predict", return_value=prediction),
+                patch("desktop.vision.verify_scene", side_effect=lambda *a: access.revoked.set()),
+                self.assertRaisesRegex(RuntimeError, "условия захвата"),
+            ):
+                self.vision.run(self.window, self.native, step, lambda: True)
+        self.native.click.assert_not_called()
+
     def test_stream_stops_on_focus_cursor_or_window_change(self):
         step = Step(action="visual_click", target="dot", stream=True, expect={"name": "OK"})
         box = (0, 0, 380, 220)

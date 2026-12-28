@@ -1,4 +1,5 @@
 from os import environ
+from contextlib import nullcontext
 from time import perf_counter, sleep
 
 from comtypes import COMError
@@ -6,6 +7,8 @@ from PIL import ImageChops, ImageStat
 
 from .feed import LatestReply
 from .quick import elapsed
+from .sky_metrics import mark
+from . import sky_frame_access
 from .window import capture_rect
 from .win_ui import Control, InputSent, automation, cursor, foreground, guard, require, stopped, title, uia
 
@@ -44,20 +47,32 @@ def same_patch(image, current, point, area=None):
     return diff.getbbox() is None
 
 
+class TargetChanged(RuntimeError):
+    pass
+
+
 def verify_patch(image, current, point, area=None):
-    require(same_patch(image, current, point, area), "Изображение цели изменилось. Нажатие отменено")
+    if not same_patch(image, current, point, area):
+        raise TargetChanged("Изображение цели изменилось. Нажатие отменено")
 
 
 def predict_stream(dexter, image, target, stop, timeout, preview, *, capture, fps, valid):
     started = perf_counter()
     deadline = started + timeout
     discarded = None
+    binding = sky_frame_access.current.get()
+    captured_at = binding[1] if binding else started
     while True:
         require(not stop.is_set() and valid() and perf_counter() < deadline, "Поток Dexter остановлен")
-        point, reference = dexter.locate(
-            image, target, stop, deadline - perf_counter(), preview, capture=capture, fps=fps, valid=valid
-        )
+        with sky_frame_access.bind(binding[0], captured_at) if binding else nullcontext():
+            if discarded:
+                mark("prediction_end")
+                mark("prediction")
+            point, reference = dexter.locate(
+                image, target, stop, deadline - perf_counter(), preview, capture=capture, fps=fps, valid=valid
+            )
         require(not stop.is_set() and valid() and perf_counter() < deadline, "Поток Dexter остановлен")
+        captured_at = perf_counter()
         image = capture()
         require(not stop.is_set() and valid() and perf_counter() < deadline, "Поток Dexter остановлен")
         if same_patch(reference, image, point):
@@ -115,13 +130,15 @@ class Vision:
                 raise RuntimeError("Клиент Dexter не установлен") from error
             self.dexter = Dexter()
 
+        binding = sky_frame_access.current.get()
+
         def preview(jpeg):
             require(valid(), "Доступ отозван")
-            self.preview.publish("Dexter", 200, "image/jpeg", jpeg, start)
+            self.preview.publish("Dexter", 200, "image/jpeg", jpeg, start,
+                                 available=binding[0].available if binding else None)
 
         start = perf_counter()
         timeout = step.timeout_ms / 1000 if "timeout_ms" in step.model_fields_set else 6
-        from .sky_metrics import mark
         mark("prediction")
         try:
             if step.stream:
@@ -145,7 +162,7 @@ class Vision:
                     timing.update(frames=count, fps_limit=step.fps)
                 match = locate_sample(image, sample)
                 if match:
-                    return (left + match[0], top + match[1]), "sample", image
+                    return (left + match[0], top + match[1]), "sample", image, None
                 due = captured_at + 1 / step.fps
                 if count == step.max_frames or due >= deadline:
                     break
@@ -177,11 +194,13 @@ class Vision:
                 return fresh
 
             require(active(), "Доступ отозван")
-            (x, y), image = self.predict(image, step, active, capture=capture)
+            with sky_frame_access.window_frames(window, box, valid, captured_at, step.area) as access:
+                (x, y), image = self.predict(image, step, active, capture=capture)
             require(active(), "Доступ отозван")
         else:
-            x, y = self.predict(image, step, valid)
-        return (left + x, top + y), "dexter", image
+            with sky_frame_access.window_frames(window, box, valid, captured_at, step.area) as access:
+                x, y = self.predict(image, step, valid)
+        return (left + x, top + y), "dexter", image, access
 
     def run(self, window, native, step, valid):
         require("tabrin" not in title(window.hwnd).casefold(), "Управление панелью Tabrin недоступно")
@@ -219,8 +238,10 @@ class Vision:
             require(key in self.samples or len(self.samples) < 32, "Лимит образцов для этого подключения")
             self.samples[key] = sample
             return {"sample": step.sample, "size": sample.size, **timing}
+        access = None
         if image is not None:
-            point, source, image = self.resolve(window, box, image, area, step, valid, timing, capture_start, mouse)
+            point, source, image, access = self.resolve(window, box, image, area, step, valid, timing, capture_start, mouse)
+            require(access is None or access.available(), "Изменились условия захвата окна")
         if source == "dexter" and self.dexter:
             timing.update(self.dexter.timing)
         timing["locate_ms"] = max(0, round(elapsed(start) - timing["capture_ms"], 1))
@@ -240,7 +261,7 @@ class Vision:
                 control = Control.from_element(window.hwnd, automation.ElementFromPoint(uia.tagPOINT(px, py)))
             window.verify()
             require(valid() and window.client_box() == box and cursor() == mouse, "Нажатие отменено")
-            native.click(control, px, py)
+            native.click(sky_frame_access.checked_control(control, access), px, py)
             timing["sent_ms"] = elapsed(step_start)
             sent = perf_counter()
             result["clicked"] = True
