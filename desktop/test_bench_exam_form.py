@@ -70,8 +70,30 @@ class ExamFormTests(unittest.TestCase):
             self.assertEqual(source.read_bytes(), b"old")
 
 
+class PickerClosureTests(unittest.TestCase):
+    def test_destroyed_children_allowed_but_replaced_dialog_is_not(self):
+        from . import sky_file_dialog as dialog
+
+        with patch.object(dialog, "user") as user, patch.object(dialog, "_class_name") as names, patch.object(
+                dialog, "pid") as pid, patch.object(form, "picker_button") as button:
+            for case in ("hidden", "destroyed", "child_gone", "visible", "owner", "pid", "class", "root",
+                         "different_button", "button_survives"):
+                with self.subTest(case=case):
+                    user.IsWindowVisible.return_value = case == "visible"
+                    user.IsWindow.side_effect = {9:case not in ("destroyed","button_survives"),
+                                                 10:case not in ("child_gone","destroyed")}.get
+                    user.GetWindow.return_value = 8 if case == "owner" else 7
+                    user.GetAncestor.return_value = 8 if case == "root" else 7
+                    names.return_value = "Other" if case == "class" else "#32770"
+                    pid.return_value = 92 if case == "pid" else 91
+                    button.return_value = (11,9,91) if case == "different_button" else (10,9,91)
+                    self.assertEqual(form.picker_closed(7, (10,9,91)), case in ("hidden", "destroyed", "child_gone"))
+
+
 class ObservationTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
+        self.enabled = self.enterContext(patch.object(form, "form_enabled", return_value=True))
+        self.closed = self.enterContext(patch.object(form, "picker_closed", return_value=True))
         self.state = dict(pid=4, escaped=False, available=True, display=96, window_dpi=96, foreground=7,
                           input_held=False, input_tick=123)
         self.events = []
@@ -86,12 +108,292 @@ class ObservationTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(await self.watch())
         self.events.clear()
         self.assertTrue(await self.watch())
+        self.assertEqual(self.watch.details, dict(reason="foreground", current="form", events=["other","form"],
+                                                  count=2, during_execution=True))
+
+    async def test_return_without_button_event_pins_closed_picker_and_requires_enabled_owner(self):
+        from . import sky_file_dialog as dialog
+
+        with patch.object(dialog, "user") as user, patch.object(form, "form_renderer", return_value=None), patch.object(
+                form, "owned_picker", return_value=True), patch.object(form, "picker_button", return_value=(10,9,91)):
+            for case in ("normal", "rebound", "reuse", "disabled"):
+                with self.subTest(case=case):
+                    self.state["foreground"] = 9
+                    self.enabled.return_value = True
+                    self.closed.return_value = True
+                    watch = form.monitor(dict(hwnd=7, pid=4), self.state.copy(), self.page, "fixture", set(), lambda: queue)
+                    queue = (9,)
+                    user.IsWindowVisible.return_value = True
+                    self.assertFalse(await watch())
+                    self.state["foreground"] = 7
+                    queue = (7,)
+                    user.IsWindowVisible.return_value = False
+                    self.closed.return_value = case != "rebound"
+                    self.assertEqual(await watch(), case == "rebound")
+                    self.closed.assert_called_with(7, (10,9,91))
+                    if case == "reuse":
+                        user.IsWindowVisible.return_value = True
+                        queue = (9,)
+                        self.state["foreground"] = 9
+                        self.assertTrue(await watch())
+                    self.state["foreground"] = 7
+                    queue = ()
+                    self.enabled.return_value = case != "disabled"
+                    self.assertEqual(await watch(False), case != "normal")
+
+    async def test_disabled_form_invalidates_snapshot_without_any_dialog(self):
+        self.enabled.return_value = False
+        self.assertTrue(await self.watch(False))
+        self.enabled.return_value = True
+        self.assertTrue(await self.watch())
+
+    async def test_only_pinned_transient_renderer_during_execution(self):
+        from . import sky_file_dialog as dialog
+
+        with patch.object(dialog, "user") as user, patch.object(dialog, "pid") as pid, patch.object(
+                dialog, "_class_name") as names, patch.object(form, "owned_picker", return_value=False):
+            for case in ("same", "unknown", "replaced", "wrong_pid", "hidden", "disabled", "foreign_parent",
+                         "foreign_root", "foreign_owner", "wrong_class", "active", "snapshot", "extra"):
+                with self.subTest(case=case):
+                    self.state["foreground"] = 7
+                    user.GetWindow.return_value = 8
+                    user.GetAncestor.side_effect = lambda child, kind: 7
+                    user.IsWindowVisible.return_value = True
+                    user.IsWindowEnabled.return_value = True
+                    pid.return_value = 4
+                    names.side_effect = {7:"Chrome_WidgetWin_1", 8:"Chrome_RenderWidgetHostHWND"}.get
+                    queue = {"extra": (8, 11, 7), "unknown": (9, 7)}.get(case, (8, 7))
+                    watch = form.monitor(dict(hwnd=7, pid=4), self.state.copy(), self.page, "fixture", set(), lambda: queue)
+                    user.GetWindow.return_value = 9 if case == "replaced" else 8
+                    pid.return_value = 5 if case == "wrong_pid" else 4
+                    user.IsWindowVisible.return_value = case != "hidden"
+                    user.IsWindowEnabled.return_value = case != "disabled"
+                    bad_kind = {"foreign_parent":1, "foreign_root":2, "foreign_owner":3}.get(case)
+                    user.GetAncestor.side_effect = lambda child, kind: 11 if kind == bad_kind else 7
+                    if case == "wrong_class":
+                        names.side_effect = {7:"Chrome_WidgetWin_1", 8:"Other"}.get
+                    self.state["foreground"] = 8 if case == "active" else 7
+                    self.assertEqual(await watch(case != "snapshot"), case != "same")
+                    queue = ()
+                    self.state["foreground"] = 7
+                    self.assertEqual(await watch(False), case != "same")
+
+    async def test_disabled_renderer_must_lead_directly_to_bound_picker(self):
+        from . import sky_file_dialog as dialog
+
+        with patch.object(dialog, "user") as user, patch.object(form, "form_renderer") as renderer, patch.object(
+                form, "owned_picker") as owned, patch.object(form, "picker_button") as button, patch.object(
+                form, "perf_counter") as clock:
+            for case in ("shown", "hidden_first", "expired", "reenabled", "foreign", "replaced", "extra",
+                         "missing_button", "repeated", "snapshot", "cancel", "wrong_renderer", "different_picker"):
+                with self.subTest(case=case):
+                    self.state.update(foreground=7, escaped=False)
+                    clock.return_value = 1
+                    renderer.return_value = 8
+                    owned.return_value = True
+                    self.enabled.return_value = True
+                    queue = (8, 7)
+                    watch = form.monitor(dict(hwnd=7, pid=4), self.state.copy(), self.page, "fixture", set(), lambda: queue)
+                    self.enabled.return_value = False
+                    renderer.return_value = 12 if case == "wrong_renderer" else 8
+                    self.assertEqual(await watch(), case == "wrong_renderer")
+                    queue = (8, 7) if case == "repeated" else ()
+                    clock.return_value = 1.5 if case == "expired" else 1.1
+                    self.enabled.return_value = case == "reenabled"
+                    renderer.return_value = 11 if case == "replaced" else 8
+                    self.state["escaped"] = case == "cancel"
+                    blocked = case in ("wrong_renderer", "repeated", "expired", "reenabled", "replaced", "cancel", "snapshot")
+                    self.assertEqual(await watch(case != "snapshot"), blocked)
+                    self.state.update(foreground=9, escaped=False)
+                    queue = (11,9) if case == "extra" else (9,)
+                    user.IsWindowVisible.return_value = case not in ("hidden_first", "different_picker")
+                    owned.return_value = case != "foreign"
+                    button.return_value = None if case == "missing_button" else (10,9,91)
+                    with patch.object(dialog, "pid", return_value=91):
+                        self.assertEqual(await watch(), case not in ("shown", "hidden_first", "different_picker"))
+                        user.IsWindowVisible.return_value = True
+                        queue = ()
+                        self.state["foreground"] = 12 if case == "different_picker" else 9
+                        self.assertEqual(await watch(), case not in ("shown", "hidden_first"))
+                    self.state["foreground"] = 7
+                    self.enabled.return_value = True
+                    self.assertEqual(await watch(False), case not in ("shown", "hidden_first"))
 
     async def test_picker_during_execution_only(self):
         self.state["foreground"] = 9
         with patch.object(form, "owned_picker", return_value=True):
             self.assertFalse(await self.watch())
             self.assertTrue(await self.watch(False))
+
+    async def test_only_exact_button_dialog_form_sequence_after_visible_picker(self):
+        from . import sky_file_dialog as dialog
+
+        with patch.object(dialog, "user") as user, patch.object(form, "form_renderer", return_value=None), patch.object(
+                form, "owned_picker", side_effect=lambda owner, target, original, opening: target == 9 and opening), patch.object(
+                form, "picker_button") as button:
+            for case in ("closed", "changed", "different_button", "dialog_changed", "new_pid", "still_visible",
+                         "missing_dialog", "extra", "unseen", "snapshot", "focus_elsewhere"):
+                with self.subTest(case=case):
+                    self.state["foreground"] = 7
+                    watch = form.monitor(dict(hwnd=7, pid=4), self.state.copy(), self.page, "fixture", set(), lambda: queue)
+                    user.IsWindowVisible.return_value = True
+                    button.return_value = (10, 9, 91)
+                    if case != "unseen":
+                        self.state["foreground"] = 9
+                        queue = (9,)
+                        self.assertFalse(await watch())
+                    self.state["foreground"] = 11 if case == "focus_elsewhere" else 7
+                    queue = {"different_button":(12,9,7), "dialog_changed":(10,8,7), "extra":(10,11,9,7),
+                             "missing_dialog":(10,7)}.get(case, (10,9,7))
+                    user.IsWindowVisible.return_value = case == "still_visible"
+                    button.return_value = {"changed":None, "new_pid":(10,9,92)}.get(case, (10,9,91))
+                    self.assertEqual(await watch(case != "snapshot"), case != "closed")
+                    self.state["foreground"] = 7
+                    self.assertTrue(await watch())
+
+    async def test_close_split_across_polls_is_bounded_and_latched(self):
+        from . import sky_file_dialog as dialog
+
+        with patch.object(dialog, "user") as user, patch.object(form, "form_renderer", return_value=None), patch.object(
+                form, "owned_picker", return_value=True), patch.object(form, "picker_button") as button, patch.object(
+                form, "perf_counter") as clock:
+            for case in ("returned", "expired", "reopened", "changed", "extra", "snapshot", "cancel"):
+                with self.subTest(case=case):
+                    self.closed.return_value = True
+                    self.state.update(foreground=9, escaped=False)
+                    queue = (9,)
+                    clock.return_value = 1
+                    watch = form.monitor(dict(hwnd=7, pid=4), self.state.copy(), self.page, "fixture", set(), lambda: queue)
+                    user.IsWindowVisible.return_value = True
+                    button.return_value = (10,9,91)
+                    self.assertFalse(await watch())
+                    user.IsWindowVisible.return_value = False
+                    queue = (10,9)
+                    self.assertFalse(await watch())
+                    queue = (11,) if case == "extra" else ()
+                    clock.return_value = 1.5 if case == "expired" else 1.1
+                    user.IsWindowVisible.return_value = case == "reopened"
+                    if case == "changed":
+                        button.return_value = (10,9,92)
+                    self.closed.return_value = case != "changed"
+                    self.state["escaped"] = case == "cancel"
+                    self.assertEqual(await watch(case != "snapshot"), case != "returned")
+                    queue = (7,)
+                    self.state.update(foreground=7, escaped=False)
+                    self.assertEqual(await watch(), case != "returned")
+
+    async def test_open_button_event_while_dialog_still_visible(self):
+        from . import sky_file_dialog as dialog
+
+        with patch.object(dialog, "user") as user, patch.object(form, "form_renderer", return_value=None), patch.object(
+                form, "owned_picker") as owned, patch.object(form, "picker_button") as button, patch.object(
+                form, "perf_counter", return_value=2) as clock:
+            for case in ("closed", "changed", "visible_again", "stuck", "not_owned", "repeated"):
+                with self.subTest(case=case):
+                    self.state["foreground"] = 9
+                    clock.return_value = 2
+                    queue = (9,)
+                    owned.return_value = True
+                    user.IsWindowVisible.return_value = True
+                    button.return_value = (10,9,91)
+                    watch = form.monitor(dict(hwnd=7, pid=4), self.state.copy(), self.page, "fixture", set(), lambda: queue)
+                    self.assertFalse(await watch())
+                    queue = (10,9)
+                    self.assertFalse(await watch())
+                    queue = (10,9) if case == "repeated" else ()
+                    clock.return_value = 2.5 if case == "stuck" else 2.1
+                    owned.return_value = case != "not_owned"
+                    if case == "changed":
+                        button.return_value = (10,9,92)
+                    self.assertEqual(await watch(), case not in ("closed", "visible_again"))
+                    user.IsWindowVisible.return_value = False
+                    self.assertEqual(await watch(), case not in ("closed", "visible_again"))
+                    if case == "visible_again":
+                        user.IsWindowVisible.return_value = True
+                        self.assertTrue(await watch())
+                    self.state["foreground"] = 7
+                    queue = (7,)
+                    self.assertEqual(await watch(), case != "closed")
+
+    async def test_hidden_picker_can_destroy_button_one_poll_before_return(self):
+        from . import sky_file_dialog as dialog
+
+        with patch.object(dialog, "user") as user, patch.object(form, "form_renderer", return_value=None), patch.object(
+                form, "owned_picker", return_value=True), patch.object(form, "picker_button") as button:
+            self.state["foreground"] = 9
+            queue = (9,)
+            watch = form.monitor(dict(hwnd=7, pid=4), self.state.copy(), self.page, "fixture", set(), lambda: queue)
+            user.IsWindowVisible.return_value = True
+            button.return_value = (10,9,91)
+            self.assertFalse(await watch())
+            user.IsWindowVisible.return_value = False
+            queue = (10,9)
+            self.assertFalse(await watch())
+            button.return_value = None
+            queue = ()
+            self.assertFalse(await watch())
+            self.closed.assert_called_with(7, (10,9,91))
+            self.state["foreground"] = 7
+            queue = (7,)
+            self.assertFalse(await watch())
+            queue = ()
+            self.assertFalse(await watch(False))
+
+    async def test_return_cannot_rebind_or_reuse_picker(self):
+        from . import sky_file_dialog as dialog
+
+        with patch.object(dialog, "user") as user, patch.object(form, "form_renderer", return_value=None), patch.object(
+                form, "owned_picker", return_value=True), patch.object(form, "picker_button") as button, patch.object(
+                form, "perf_counter", return_value=1):
+            for case in ("shown", "new_pid", "reuse", "owner_disabled", "destroyed"):
+                with self.subTest(case=case):
+                    self.closed.return_value = True
+                    self.state["foreground"] = 9
+                    queue = (9,)
+                    watch = form.monitor(dict(hwnd=7, pid=4), self.state.copy(), self.page, "fixture", set(), lambda: queue)
+                    user.IsWindowVisible.return_value = True
+                    user.IsWindowEnabled.return_value = True
+                    user.IsWindow.return_value = True
+                    button.return_value = (10,9,91)
+                    self.assertFalse(await watch())
+                    user.IsWindowVisible.return_value = False
+                    queue = (10,9)
+                    self.assertFalse(await watch())
+                    queue = (7,)
+                    self.state["foreground"] = 7
+                    user.IsWindowVisible.return_value = case == "shown"
+                    self.closed.return_value = case not in ("shown", "new_pid")
+                    user.IsWindow.return_value = case != "destroyed"
+                    if case == "new_pid":
+                        button.return_value = (10,9,92)
+                    self.assertEqual(await watch(), case in ("shown", "new_pid"))
+                    if case == "reuse":
+                        self.state["foreground"] = 9
+                        queue = (9,)
+                        user.IsWindowVisible.return_value = True
+                        self.assertTrue(await watch())
+                    self.state["foreground"] = 7
+                    queue = ()
+                    user.IsWindowVisible.return_value = False
+                    user.IsWindowEnabled.return_value = case != "owner_disabled"
+                    self.enabled.return_value = case != "owner_disabled"
+                    self.assertEqual(await watch(False), case != "destroyed")
+
+    def test_native_button_matches_root_owner_and_process(self):
+        from . import sky_file_dialog as dialog
+
+        with patch.object(dialog, "user") as user, patch.object(dialog, "_class_name") as names, patch.object(
+                dialog, "pid") as pid:
+            for case in ("valid", "missing", "foreign", "root", "owner", "class", "pid"):
+                with self.subTest(case=case):
+                    user.GetDlgItem.return_value = 0 if case == "missing" else 10
+                    user.GetWindow.return_value = 11 if case == "foreign" else 7
+                    user.GetAncestor.side_effect = lambda handle, kind: 11 if case == "root" and kind == 2 or (
+                        case == "owner" and kind == 3) else 9 if kind == 2 else 7
+                    names.side_effect = {9:"#32770", 10:"Edit" if case == "class" else "Button"}.get
+                    pid.side_effect = {9:91, 10:92 if case == "pid" else 91}.get
+                    self.assertEqual(form.picker_button(7, 9), (10,9,91) if case == "valid" else None)
+                    user.GetDlgItem.assert_called_with(9, 1)
 
     async def test_opening_picker_must_become_visible_without_replacement(self):
         from . import sky_file_dialog as dialog

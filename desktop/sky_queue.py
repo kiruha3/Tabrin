@@ -21,6 +21,10 @@ def pointer_context(task, apps):
         context["mouse"] = ("Для действий мыши в targets напиши короткие команды Dexter на английском с глаголом "
                             "Click, Double-click, Right-click, Drag или Scroll. Один жест в строке. "
                             "Для поиска, ввода и отправки сохрани структурированные select, fill, submit.")
+    if "mspaint.exe" in apps:
+        from .sky_drawing import drawing_context
+
+        drawing_context(task.goal, context)
     return context
 
 

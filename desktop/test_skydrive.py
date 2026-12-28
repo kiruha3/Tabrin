@@ -1,3 +1,4 @@
+import asyncio
 import json
 import unittest
 from types import SimpleNamespace
@@ -11,6 +12,225 @@ from .bench_skydrive import GOALS, summarize
 
 
 class ModelTests(unittest.IsolatedAsyncioTestCase):
+    async def test_conflicting_http_form_fields_are_rejected_before_planning(self):
+        task = sky.Task(goal="Приложи акт", scene="window", hwnd=42)
+        first = json.dumps(dict(step=dict(action="done")))
+        last = json.dumps(dict(step=dict(action="attach", id=2, text="private.txt")))
+        fn = dict(name="next_step", arguments=last)
+        tool = dict(id="id", type="function", function=fn)
+        message = dict(role="assistant", content=None, tool_calls=[tool])
+        choice = dict(index=0, finish_reason="tool_calls", message=message)
+        raw = json.dumps(dict(choices=[choice]))
+        for field, conflicting in (("arguments", first), ("name", "other"), ("tool_calls", []),
+                                   ("role", "user"), ("choices", []), ("finish_reason", "length")):
+            tampered = raw.replace(f'"{field}":', f'"{field}":{json.dumps(conflicting)},"{field}":')
+            self.assertNotEqual(tampered, raw)
+            client = AsyncMock()
+            client.request.return_value = httpx.Response(200, content=tampered)
+            with self.subTest(field=field), patch.object(sky, "connection", return_value=("https://test.invalid", {})):
+                calls = []
+                with self.assertRaisesRegex(RuntimeError, "некорректный ответ"):
+                    await sky.complete_form(client, task, "План", {}, calls)
+                self.assertEqual(len(calls), 1)
+                self.assertNotIn("private", str(calls))
+
+    async def test_stream_delta_and_batch_plan_cannot_coexist(self):
+        task = sky.Task(goal="Заполни форму", scene="window", hwnd=42)
+        for planner in (sky.complete, sky.complete_form):
+            message = dict(role="assistant", content='{"steps":[{"action":"done"}]}')
+            reason = "stop"
+            if planner is sky.complete_form:
+                reason = "tool_calls"
+                fn = dict(name="next_step", arguments='{"step":{"action":"done"}}')
+                message.update(content=None, tool_calls=[dict(id="a", type="function", function=fn)])
+            for level in range(4):
+                reply = dict(choices=[dict(message=message.copy(), finish_reason=reason)])
+                choice = reply["choices"][0]
+                if level == 3:
+                    reply["object"] = "chat.completion.chunk"
+                else:
+                    (reply, choice, choice["message"])[level]["delta"] = dict(content="private")
+                with self.subTest(level=level, planner=planner), patch.object(sky, "request", AsyncMock(return_value=reply)):
+                    with self.assertRaisesRegex(RuntimeError, "Не получен полный ответ"):
+                        await planner(None, task, "План", {}, [])
+            for key, levels in (("text", (0,1,2)), ("content", (0,1)), ("output", (0,1,2)),
+                                ("output_text", (0,1,2)), ("message", (0,2)), ("choices", (1,2))):
+                for level in levels:
+                    reply = dict(object="chat.completion", choices=[dict(message=message.copy(), finish_reason=reason)])
+                    choice = reply["choices"][0]
+                    (reply, choice, choice["message"])[level][key] = '{"action":"ask","text":"private"}'
+                    with self.subTest(key=key, level=level, planner=planner), patch.object(
+                            sky, "request", AsyncMock(return_value=reply)):
+                        with self.assertRaisesRegex(RuntimeError, "Не получен полный ответ"):
+                            await planner(None, task, "План", {}, [])
+
+    async def test_single_form_proposal_is_strict_and_separate_from_text_completion(self):
+        task = sky.Task(goal="Выбери поле", scene="window", hwnd=42)
+        steps = [dict(action="fill", id=1, text="Б"), dict(action="click", id=1),
+                 dict(action="select", id=2, text="В"), dict(action="attach", id=4, text="В.txt"),
+                 dict(action="ask", text="Какое поле?"), dict(action="done")]
+        for step in steps:
+            fn = dict(name="next_step", arguments=json.dumps(dict(step=step)))
+            tool = dict(id="id", type="function", function=fn)
+            message = dict(role="assistant", content=None, tool_calls=[tool])
+            reply = dict(choices=[dict(message=message, finish_reason="tool_calls")], usage=dict(total_tokens=8))
+            calls = []
+            with self.subTest(step=step), patch.object(sky, "request", AsyncMock(return_value=reply)) as request:
+                response = await sky.complete_form(None, task, "План", {}, calls)
+                self.assertEqual(json.loads(response), step)
+                self.assertEqual(calls[0]["tokens"], 8)
+                body = request.await_args.args[-1]
+                self.assertNotIn("response_format", body)
+                self.assertIs(body["parallel_tool_calls"], False)
+                self.assertEqual(body["tool_choice"]["function"]["name"], "next_step")
+                self.assertTrue(body["tools"][0]["function"]["strict"])
+                with self.assertRaises(RuntimeError):
+                    await sky.complete(None, task, "План", {}, [])
+
+    async def test_reject_conflicting_form_proposals_without_exposing_arguments(self):
+        task = sky.Task(goal="Открой форму", scene="window", hwnd=42)
+        fn = dict(name="next_step", arguments='{"step":{"action":"ask","text":"private"}}')
+        tool = dict(id="first", type="function", function=fn)
+        message = dict(role="assistant", tool_calls=[tool])
+        choice = dict(message=message, finish_reason="tool_calls")
+        cases = [dict(choices=[choice, choice]), dict(choices=[choice], error="private")]
+        cases.extend(dict(choices=[dict(choice, finish_reason=reason)]) for reason in (None, "stop", "length"))
+        changes = [dict(role="user"), dict(tool_calls=[tool, tool]), dict(tool_calls=[]), dict(content="private"),
+                   dict(refusal="private"), dict(function_call=fn), dict(error="private")]
+        for change in (dict(id=""), dict(type="other"), dict(function=dict(fn, name="other")), dict(content="private")):
+            changes.append(dict(tool_calls=[dict(tool, **change)]))
+        for raw in ('{}', '{}{}', '{"step":{"action":"done","action":"click","id":1}}',
+                    '{"step":{"action":"done"},"step":{"action":"done"}}', '{"step":{"action":"attach","id":1}}',
+                    '{"step":{"action":"scroll","pixels":5}}', '{"step":{"action":"click","id":true}}',
+                    '{"step":{"action":"click","id":1,"text":""}}', '{"step":{"action":"fill","id":1,"text":""}}',
+                    '{"step":{"action":"done","finish_if":null}}', '{"step":{"action":"done"}}{}', None):
+            changes.append(dict(tool_calls=[dict(tool, function=dict(fn, arguments=raw))]))
+        cases.extend(dict(choices=[dict(choice, message=dict(message, **change))]) for change in changes)
+        for case in cases:
+            with self.subTest(case=case), patch.object(sky, "request", AsyncMock(return_value=case)) as request:
+                calls = []
+                with self.assertRaisesRegex(RuntimeError, "^Не получен полный ответ модели$"):
+                    await sky.complete_form(None, task, "План", {}, calls)
+                request.assert_awaited_once()
+                self.assertNotIn("private", str(calls))
+
+    async def test_cancelled_probe_blocks_pending_input_even_if_callback_is_ready(self):
+        from . import win_ui
+
+        calls = []
+        released = asyncio.Event()
+        async def running(task, report, worker, chromium, origin, valid, resume):
+            await released.wait()
+            if valid():
+                calls.append("invoke")
+
+        async def disconnected():
+            probe = asyncio.get_running_loop().create_future()
+            probe.cancel()
+            released.set()
+            await probe
+
+        task = sky.Task(goal="Действие", scene="window", hwnd=42)
+        with patch.object(sky, "session", running), patch.object(win_ui, "user") as user:
+            user.GetAsyncKeyState.return_value = 0
+            try:
+                report = await asyncio.wait_for(sky.run(task, None, None, "", disconnected), 1)
+                self.assertEqual(calls, [])
+                self.assertFalse(report["ok"])
+                self.assertEqual(report["error_code"], "stopped")
+                self.assertFalse(report.get("input_sent"))
+            finally:
+                win_ui.stopped.clear()
+
+    async def test_normal_probe_shutdown_preserves_success(self):
+        from . import win_ui
+
+        ready = asyncio.Event()
+        async def running(task, report, worker, chromium, origin, valid, resume):
+            await ready.wait()
+
+        async def disconnected():
+            ready.set()
+            await asyncio.sleep(10)
+
+        task = sky.Task(goal="Действие", scene="window", hwnd=42)
+        with patch.object(sky, "session", running), patch.object(win_ui, "user") as user:
+            user.GetAsyncKeyState.return_value = 0
+            try:
+                report = await asyncio.wait_for(sky.run(task, None, None, "", disconnected), 1)
+                self.assertTrue(report["ok"])
+                self.assertFalse(win_ui.stopped.is_set())
+            finally:
+                win_ui.stopped.clear()
+
+    async def test_stop_overrides_simultaneous_question_after_input(self):
+        from . import win_ui
+
+        async def running(task, report, worker, chromium, origin, valid, resume):
+            sky.sky_metrics.mark("input_started")
+            report.update(clarify=True, reply_to="test-token", choices=["private"], error="private")
+            await asyncio.sleep(10)
+
+        task = sky.Task(goal="Действие", scene="window", hwnd=42)
+        with patch.object(sky, "session", running), patch.object(win_ui, "user") as user, patch.dict(
+                agent.pending, {"test-token": object()}):
+            user.GetAsyncKeyState.return_value = 0
+            try:
+                failed = AsyncMock(side_effect=RuntimeError("private"))
+                report = await asyncio.wait_for(sky.run(task, None, None, "", failed), 1)
+                self.assertEqual(report["error_code"], "stopped")
+                self.assertEqual(report["effect"], "unknown")
+                self.assertNotIn("private", str(report))
+                self.assertNotIn("test-token", agent.pending)
+                self.assertFalse({"reply_to","choices","clarify"} & report.keys())
+            finally:
+                win_ui.stopped.clear()
+
+    async def test_disconnection_probe_failure_stops_input_and_keeps_report(self):
+        from . import win_ui
+
+        async def running(task, report, worker, chromium, origin, valid, resume):
+            sky.sky_metrics.mark("input_started")
+            await asyncio.sleep(10)
+
+        task = sky.Task(goal="Действие", scene="window", hwnd=42)
+        with patch.object(sky, "session", running), patch.object(win_ui, "user") as user:
+            user.GetAsyncKeyState.return_value = 0
+            try:
+                failed = AsyncMock(side_effect=RuntimeError("private"))
+                report = await asyncio.wait_for(sky.run(task, None, None, "", failed), 1)
+                self.assertFalse(report["ok"])
+                self.assertEqual(report["error_code"], "stopped")
+                self.assertEqual(report["effect"], "unknown")
+                self.assertNotIn("private", str(report))
+                failed.assert_awaited_once()
+            finally:
+                win_ui.stopped.clear()
+
+    async def test_conflicting_completion_never_returns_executable_content(self):
+        message = dict(content='{"steps":[{"action":"click","id":1}]}')
+        choice = dict(message=message, finish_reason="stop")
+        task = sky.Task(goal="Выбери поле", scene="window", hwnd=42)
+        cases = [dict(choices=[choice, choice]), dict(choices=[])]
+        for field in ("error", "refusal", "tool_calls", "function_call"):
+            conflict = {field:"private"}
+            cases.extend([dict(choices=[choice], **conflict), dict(choices=[dict(choice, **conflict)]),
+                          dict(choices=[dict(choice, message=dict(message, **conflict))])])
+        for index in (True, 1, "0"):
+            cases.append(dict(choices=[dict(choice, index=index)]))
+        for change in (dict(content=[]), dict(content=" "), dict(role="user")):
+            cases.append(dict(choices=[dict(choice, message=dict(message, **change))]))
+        for response in cases:
+            with self.subTest(response=response), patch.object(sky, "request", AsyncMock(return_value=response)):
+                calls = []
+                with self.assertRaisesRegex(RuntimeError, "^Не получен полный ответ модели$"):
+                    await sky.complete(None, task, "План", {}, calls)
+                self.assertEqual(len(calls), 1)
+                self.assertNotIn("private", str(calls))
+        message.update(role="assistant", refusal=None, tool_calls=[])
+        with patch.object(sky, "request", AsyncMock(return_value=dict(choices=[choice]))):
+            self.assertEqual(await sky.complete(None, task, "План", {}, []), message["content"])
+
     async def test_unavailable_provider_never_uses_dream(self):
         client = AsyncMock()
         with patch.object(sky.os, "getenv") as env:

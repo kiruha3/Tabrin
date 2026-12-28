@@ -63,17 +63,26 @@ class CheckedClick(BaseModel):
         return self
 
 
+class DrawingStep(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    action: Literal["draw"]
+    tool: Literal["pencil"] = "pencil"
+    shape: Literal["circle", "ellipse", "rectangle", "square"]
+
+
 class PointerPlan(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
     action: Literal["point", "focus", "browser", "unknown"]
     app: str = Field(default="", max_length=80)
-    targets: list[str | InputStep | CheckedClick] = Field(default_factory=list, max_length=12)
+    targets: list[str | InputStep | CheckedClick | DrawingStep] = Field(default_factory=list, max_length=12)
 
     @model_validator(mode="after")
     def targets_match(self):
         if (self.action == "point") != bool(self.targets):
             raise ValueError("Нет целей для наведения")
         for i, t in enumerate(self.targets):
+            if isinstance(t, DrawingStep) and (len(self.targets) != 1 or self.app.casefold() != "mspaint.exe"):
+                raise ValueError("Для рисунка выберите один холст Paint")
             if isinstance(t, str):
                 if not t or len(t) > 200 or not t.isprintable():
                     raise ValueError("Некорректная цель")

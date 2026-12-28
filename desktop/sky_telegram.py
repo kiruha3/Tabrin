@@ -1,5 +1,5 @@
 import re
-from .sky_controls import Accessible, item, value_of
+from .sky_controls import Accessible, Item, fingerprint, item, value_of
 from .sky_metrics import mark
 from .win_ui import COMError, InputSent, automation, bounds, require, title, uia, wait_for
 
@@ -12,6 +12,180 @@ def find(root, prop, value):
 
 def visible_class(root, name):
     return [e for e in find(root, 30012, "class " + name) if not e.CurrentIsOffscreen]
+
+
+_MEDIA_BACKGROUND = "class Ui::LayerStackWidget::BackgroundWidget"
+
+
+class MediaTransition(RuntimeError):
+    pass
+
+
+def _media_root(window):
+    try:
+        window.verify()
+        root = automation.ElementFromHandle(window.hwnd)
+        require(window.info["app"].casefold() == "telegram.exe" and root
+                and root.CurrentClassName == "class MainWindow" and not root.CurrentIsOffscreen
+                and root.CurrentProcessId == window.pid
+                and root.CurrentNativeWindowHandle in (None, 0, window.hwnd)
+                and window.identity and tuple(root.GetRuntimeId() or ()) == window.identity,
+                "Основное окно Telegram изменилось")
+        return root
+    except (COMError, RuntimeError):
+        raise RuntimeError("Не удалось подтвердить основное окно Telegram") from None
+
+
+def _visible_nodes(root, scope):
+    nodes = root.FindAll(scope, automation.CreateTrueCondition())
+    return [node for index in range(nodes.Length) if not (node := nodes.GetElement(index)).CurrentIsOffscreen]
+
+
+def _only_media_node(nodes, name, *, sole=False):
+    matches = [node for node in nodes if node.CurrentClassName == "class " + name]
+    require(len(matches) == 1 and (not sole or len(nodes) == 1),
+            "Открыт другой или неоднозначный слой Telegram")
+    return matches[0]
+
+
+def _check_media_transition(window, parents, nodes):
+    if len(nodes) > 1 or any(node.CurrentClassName != _MEDIA_BACKGROUND for node in nodes):
+        return
+    require(all(node.CurrentProcessId == window.pid and not node.CurrentIsPassword
+                and tuple(node.GetRuntimeId() or ()) for node in (*parents, *nodes)),
+            "Элементы слоя Telegram недоступны")
+    raise MediaTransition("Панель медиа ещё закрывается")
+
+
+def _media_search_wrappers(search, media):
+    wrappers = []
+    node = search
+    media_id = tuple(media.GetRuntimeId() or ())
+    for _ in range(16):
+        node = automation.RawViewWalker.GetParentElement(node)
+        if not node:
+            break
+        if tuple(node.GetRuntimeId() or ()) == media_id:
+            return wrappers
+        if node.CurrentClassName == "class Ui::InputField":
+            require(len(wrappers) < 2, "Поле поиска в панели медиа неоднозначно")
+            wrappers.append(node)
+    raise RuntimeError("Поле поиска находится вне панели медиа")
+
+
+def _media_search_empty(search):
+    try:
+        value = value_of(search)
+        require(not value.CurrentIsReadOnly and isinstance(contents := value.CurrentValue, str),
+                "Поле поиска в панели медиа недоступно")
+    except (COMError, RuntimeError):
+        raise RuntimeError("Поле поиска в панели медиа недоступно") from None
+    require(contents == "", "Поле поиска в панели медиа содержит текст")
+
+
+def blocking_media_close(window):
+    try:
+        root = _media_root(window)
+        stacks = visible_class(root, "Ui::LayerStackWidget")
+        if not stacks:
+            _media_root(window)
+            return None
+        require(len(stacks) == 1, "Открыто несколько слоёв Telegram")
+        stack = stacks[0]
+        ancestors = []
+        parent = automation.RawViewWalker.GetParentElement(stack)
+        while parent and parent.CurrentClassName == "class Ui::RpWidget":
+            require(len(ancestors) < 2, "Слой не принадлежит основному окну Telegram")
+            ancestors.append(parent)
+            parent = automation.RawViewWalker.GetParentElement(parent)
+        require(parent and tuple(parent.GetRuntimeId() or ()) == window.identity,
+                "Слой не принадлежит основному окну Telegram")
+
+        children = _visible_nodes(stack, uia.TreeScope_Children)
+        background = [node for node in children if node.CurrentClassName == _MEDIA_BACKGROUND]
+        parents = (stack, *ancestors)
+        if len(children) == len(background) <= 1:
+            _check_media_transition(window, parents, _visible_nodes(stack, uia.TreeScope_Descendants))
+        layer = _only_media_node(children, "Info::LayerWidget")
+        require(len(background) <= 1 and len(children) == len(background) + 1,
+                "В Telegram открыт другой слой")
+        wrap = _only_media_node(_visible_nodes(layer, uia.TreeScope_Children), "Info::WrapWidget", sole=True)
+        children = _visible_nodes(wrap, uia.TreeScope_Children)
+        bar = _only_media_node(children, "Info::TopBar")
+        media = _only_media_node(children, "Info::Media::Widget")
+        search = _only_media_node(visible_class(media, "Ui::InputField::Inner"), "Ui::InputField::Inner")
+        search_wrappers = _media_search_wrappers(search, media)
+        buttons = [node for node in _visible_nodes(bar, uia.TreeScope_Descendants)
+                   if node.CurrentControlType == uia.UIA_ButtonControlTypeId
+                   or node.CurrentClassName == "class Ui::IconButton"]
+        require(len(buttons) == 2 and all(node.CurrentControlType == uia.UIA_ButtonControlTypeId
+                                         and node.CurrentClassName == "class Ui::IconButton" for node in buttons),
+                "Кнопки панели медиа не распознаны")
+        names = [node.CurrentName for node in buttons]
+        back = [index for index, name in enumerate(names) if name in ("Назад", "Back")]
+        close = [index for index, name in enumerate(names) if name in ("Закрыть панель", "Close panel")]
+        require(len(back) == 1 and len(close) == 1, "Кнопка закрытия панели медиа не распознана")
+        button = buttons[close[0]]
+        label = names[close[0]]
+        require(search.CurrentControlType == uia.UIA_EditControlTypeId and search.CurrentName in ("Поиск", "Search"),
+                "Поле поиска в панели медиа не распознано")
+        contents = (layer, wrap, bar, media, search, *search_wrappers, *background, buttons[back[0]], button)
+        bound = (*parents, *contents)
+        identities = tuple(tuple(node.GetRuntimeId() or ()) for node in bound)
+        search_editors = {tuple(node.GetRuntimeId() or ()) for node in (search, *search_wrappers)}
+        panels = {node.CurrentClassName: tuple(node.GetRuntimeId() or ()) for node in (layer, wrap, bar, media)}
+        layer_id = panels["class Info::LayerWidget"]
+        require(all(identities) and len({window.identity, *identities}) == len(bound) + 1
+                and all(node.CurrentProcessId == window.pid and node.CurrentIsEnabled
+                        and not node.CurrentIsOffscreen and not node.CurrentIsPassword for node in bound),
+                "Элементы панели медиа изменились или недоступны")
+
+        _media_search_empty(search)
+        rect = bounds(button)
+        x, y, right, bottom = window.client_box()
+        require(x <= rect[0] < rect[2] <= right and y <= rect[1] < rect[3] <= bottom,
+                "Кнопка закрытия вне окна Telegram")
+        latest = visible_class(_media_root(window), "Ui::LayerStackWidget")
+        require(len(latest) == 1 and tuple(latest[0].GetRuntimeId() or ()) == identities[0],
+                "Панель медиа изменилась во время проверки")
+        nodes = _visible_nodes(latest[0], uia.TreeScope_Descendants)
+        _check_media_transition(window, parents, nodes)
+        seen = set()
+        for node in nodes:
+            identity = tuple(node.GetRuntimeId() or ())
+            require(identity and identity not in seen and node.CurrentProcessId == window.pid
+                    and not node.CurrentIsPassword, "Элементы панели медиа неоднозначны или недоступны")
+            seen.add(identity)
+            kind = node.CurrentControlType
+            require((kind != uia.UIA_EditControlTypeId or identity in search_editors)
+                    and kind not in (uia.UIA_CustomControlTypeId, uia.UIA_WindowControlTypeId,
+                                     uia.UIA_DocumentControlTypeId, uia.UIA_ComboBoxControlTypeId,
+                                     uia.UIA_SpinnerControlTypeId),
+                    "В панели медиа открыт другой диалог или редактор")
+            cls = node.CurrentClassName or ""
+            require(cls not in ("class Ui::InputField", "class Ui::InputField::Inner") or identity in search_editors,
+                    "В панели медиа открыт другой редактор")
+            require(cls not in panels or identity == panels[cls], "Открыто несколько панелей Telegram")
+            if identity != layer_id:
+                require(not node.GetCurrentPropertyValue(uia.UIA_IsDialogPropertyId)
+                        and not re.search(r"(?:Layer(?:Stack)?(?:Widget)?|Box(?:Layer|Content|Widget)|"
+                                          r"ConfirmBox|GenericBox|Dialog|Popup(?:Menu|Widget)?)$", cls),
+                        "В панели медиа открыт другой диалог или редактор")
+
+        require(seen.issuperset(identities[len(parents):])
+                and tuple(tuple(node.GetRuntimeId() or ()) for node in bound) == identities
+                and button.CurrentName == label and button.CurrentIsEnabled and not button.CurrentIsOffscreen
+                and not search.CurrentIsOffscreen and search.CurrentIsEnabled and not search.CurrentIsPassword,
+                "Панель медиа изменилась во время проверки")
+        _media_search_empty(search)
+        try:
+            window.verify()
+        except (COMError, RuntimeError):
+            raise RuntimeError("Не удалось подтвердить основное окно Telegram") from None
+        digest = fingerprint(repr((window.hwnd, window.pid, window.identity, identities, "")))
+        return button, Item("button", label, identities[-1], rect, label, "dismiss_layer", False, digest)
+    except COMError:
+        raise RuntimeError("Не удалось прочитать слой Telegram") from None
 
 
 def message_editors(window):
@@ -342,6 +516,14 @@ class Telegram(Accessible):
                 "Нельзя различить одноимённые чаты по заголовку. Откройте нужный чат вручную")
 
     def items(self, window):
+        if self.terms and not self.contact and not self.use_current:
+            try:
+                blocker = blocking_media_close(window)
+            except MediaTransition:
+                return
+            if blocker is not None:
+                yield blocker
+                return
         panel, field, value = search_field(window, optional=True)
         if field:
             yield field, item(field, "textbox", "Поиск", replaceable="search")

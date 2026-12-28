@@ -1,4 +1,5 @@
 import argparse
+from contextlib import ExitStack, contextmanager
 import ctypes
 from ctypes import wintypes
 from dataclasses import dataclass, field
@@ -7,6 +8,7 @@ import json
 from pathlib import Path, PureWindowsPath
 import stat
 import sys
+from threading import get_ident
 from urllib.parse import unquote, urlsplit
 
 from . import bench_exam
@@ -16,6 +18,14 @@ TASKS = ("W03", "W04")
 VERSIONS = ("baseline", "current")
 CLASSES = ("CabinetWClass", "ExploreWClass")
 ENGINE = "dexter"
+MONITOR_REASONS = frozenset({
+    "escape", "input_held", "user_takeover", "stopped", "desktop_unavailable", "display_changed",
+    "foreground_changed", "foreground_monitor_unavailable", "physical_input_monitor_unavailable",
+    "monitor_thread_changed", "monitor_unavailable", "monitor_not_started", "execution_exception",
+    "window_identity_changed", "window_busy", "window_unavailable", "ambiguous_shell_window",
+    "window_outside_fixture", "window_location_changed", "invalid_shell_location", "fixture_changed",
+    "path_outside_exam", "reparse_point", "untrusted_directory", "untrusted_file", "initial_fixture_mismatch",
+})
 
 
 class CheckDenied(ValueError):
@@ -62,6 +72,10 @@ class WindowState:
     explorer: bool
     escape: bool
     held: bool
+    available: bool = True
+    enabled: bool = True
+    process_created: int | None = None
+    thread_id: int | None = None
 
 
 def checked_path(path, root, *, regular=False, create=False):
@@ -147,8 +161,11 @@ def check_initial(series, attempt, archive):
 def explorer_path(url):
     if type(url) is not str or any(ord(char) < 32 for char in url):
         raise CheckDenied("invalid_shell_location")
-    parts = urlsplit(url)
-    path = unquote(parts.path, errors="strict")
+    try:
+        parts = urlsplit(url)
+        path = unquote(parts.path, errors="strict")
+    except ValueError:
+        raise CheckDenied("invalid_shell_location") from None
     if (parts.scheme != "file" or parts.netloc or parts.query or parts.fragment
             or not path[:4].casefold() == "/e:/"):
         raise CheckDenied("invalid_shell_location")
@@ -159,31 +176,44 @@ def explorer_path(url):
     return PureWindowsPath("E:/", *names)
 
 
-def require_pin(state, pin):
+def require_pin(state, pin, *, allow_held=False):
     if state.escape:
         raise CheckDenied("escape")
-    if state.held:
+    if not state.available or not state.foreground:
+        raise CheckDenied("desktop_unavailable")
+    if state.held and not allow_held:
         raise CheckDenied("input_held")
-    if not state.explorer or state.pid != pin.pid or state.foreground != pin.hwnd:
+    if not state.explorer or state.pid != pin.pid:
         raise CheckDenied("window_identity_changed")
+    if state.foreground != pin.hwnd:
+        raise CheckDenied("foreground_changed")
+    if not state.enabled:
+        raise CheckDenied("window_busy")
 
 
-def check_window(pin, folder, *, identity, location, allow_subfolders=False):
-    before = identity(pin.hwnd)
-    require_pin(before, pin)
-    observed = explorer_path(location(pin.hwnd))
+def check_window(pin, folder, *, identity, location, allow_subfolders=False, allow_held=False):
     expected = PureWindowsPath(folder)
-    if observed != expected and not (allow_subfolders and observed.is_relative_to(expected)):
-        raise CheckDenied("window_outside_fixture")
-    seen = checked_path(Path(observed), bench_exam.ROOT)
-    levels = len(observed.relative_to(expected).parts)
-    seen_root = seen.parents[levels-1] if levels else seen
-    if not seen_root.samefile(folder):
-        raise CheckDenied("window_outside_fixture")
-    if explorer_path(location(pin.hwnd)) != observed:
+
+    def observe():
+        observed = explorer_path(location(pin.hwnd))
+        if observed != expected and not (allow_subfolders and observed.is_relative_to(expected)):
+            raise CheckDenied("window_outside_fixture")
+        seen = checked_path(Path(observed), bench_exam.ROOT)
+        levels = len(observed.relative_to(expected).parts)
+        seen_root = seen.parents[levels-1] if levels else seen
+        if not seen_root.samefile(folder):
+            raise CheckDenied("window_outside_fixture")
+        info = seen.stat()
+        return observed, info.st_dev, info.st_ino
+
+    before = identity(pin.hwnd)
+    require_pin(before, pin, allow_held=allow_held)
+    if observe() != observe():
         raise CheckDenied("window_location_changed")
     after = identity(pin.hwnd)
-    require_pin(after, pin)
+    require_pin(after, pin, allow_held=allow_held)
+    if (after.process_created, after.thread_id) != (before.process_created, before.thread_id):
+        raise CheckDenied("window_identity_changed")
 
 
 def native_identity(hwnd):
@@ -205,10 +235,18 @@ def native_identity(hwnd):
     close_handle = function(kernel, "CloseHandle", boolean, handle)
     image_name = function(kernel, "QueryFullProcessImageNameW", boolean, handle, dword, string, ctypes.POINTER(dword))
     windows_dir = function(kernel, "GetWindowsDirectoryW", ctypes.c_uint, string, ctypes.c_uint)
+    filetime_ptr = ctypes.POINTER(wintypes.FILETIME)
+    process_times = function(kernel, "GetProcessTimes", boolean, handle, *([filetime_ptr] * 4))
+    cursor = function(user, "GetCursorPos", boolean, ctypes.POINTER(wintypes.POINT))
+    visible = function(user, "IsWindowVisible", boolean, handle)
+    enabled = function(user, "IsWindowEnabled", boolean, handle)
+    hung = function(user, "IsHungAppWindow", boolean, handle)
     pid = dword()
     title = ctypes.create_unicode_buffer(64)
     explorer = False
-    if window_pid(hwnd, ctypes.byref(pid)) and class_name(hwnd, title, len(title)) and title.value in CLASSES:
+    born = None
+    thread = window_pid(hwnd, ctypes.byref(pid))
+    if thread and visible(hwnd) and class_name(hwnd, title, len(title)) and title.value in CLASSES:
         process = open_process(0x1000, False, pid.value)
         if process:
             try:
@@ -217,11 +255,17 @@ def native_identity(hwnd):
                 base = ctypes.create_unicode_buffer(32768)
                 if image_name(process, 0, image, ctypes.byref(size)) and 0 < windows_dir(base, len(base)) < len(base):
                     explorer = PureWindowsPath(image.value) == PureWindowsPath(base.value, "explorer.exe")
+                if explorer:
+                    times = [wintypes.FILETIME() for _ in range(4)]
+                    if process_times(process, *(ctypes.byref(value) for value in times)):
+                        born = (times[0].dwHighDateTime << 32) | times[0].dwLowDateTime
             finally:
                 close_handle(process)
     return WindowState(
         pid.value, foreground(), explorer, bool(key_state(0x1B) & 0x8000),
         any(key_state(key) & 0x8000 for key in (0x01, 0x02, 0x04, 0x05, 0x06, 0x10, 0x11, 0x12, 0x5B, 0x5C)),
+        available=bool(cursor(ctypes.byref(wintypes.POINT()))), enabled=bool(enabled(hwnd)) and not hung(hwnd),
+        process_created=born, thread_id=thread or None,
     )
 
 
@@ -234,9 +278,238 @@ def shell_location(hwnd):
         item = windows.Item(index)
         if item is not None and item.HWND == hwnd:
             matching.append(item)
-    if len(matching) != 1 or matching[0].Busy:
+    if not matching:
+        raise CheckDenied("window_unavailable")
+    if len(matching) != 1:
         raise CheckDenied("ambiguous_shell_window")
+    if matching[0].Busy:
+        raise CheckDenied("window_busy")
     return matching[0].LocationURL
+
+
+def physical_input_reason(flags, *, keyboard, escape=False):
+    if flags & (0x12 if keyboard else 0x03):
+        return None
+    return "escape" if escape else "user_takeover"
+
+
+@contextmanager
+def watch_physical_input():
+    user = ctypes.WinDLL("user32", use_last_error=True)
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    hook_proc = ctypes.WINFUNCTYPE(wintypes.LPARAM, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM)
+    user.SetWindowsHookExW.argtypes = (ctypes.c_int, hook_proc, wintypes.HMODULE, wintypes.DWORD)
+    user.SetWindowsHookExW.restype = wintypes.HANDLE
+    user.CallNextHookEx.argtypes = (wintypes.HANDLE, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM)
+    user.CallNextHookEx.restype = wintypes.LPARAM
+    user.UnhookWindowsHookEx.argtypes = (wintypes.HANDLE,)
+    kernel.GetModuleHandleW.argtypes = (wintypes.LPCWSTR,)
+    kernel.GetModuleHandleW.restype = wintypes.HMODULE
+
+    class KeyEvent(ctypes.Structure):
+        _fields_ = [("vk", wintypes.DWORD), ("scan", wintypes.DWORD), ("flags", wintypes.DWORD)]
+
+    class MouseEvent(ctypes.Structure):
+        _fields_ = [("point", wintypes.POINT), ("data", wintypes.DWORD), ("flags", wintypes.DWORD)]
+
+    reason = None
+
+    def callback(event_type, keyboard):
+        @hook_proc
+        def observe(code, message, data):
+            nonlocal reason
+            if code == 0 and reason is None:
+                if not data:
+                    reason = "physical_input_monitor_unavailable"
+                else:
+                    event = ctypes.cast(data, ctypes.POINTER(event_type)).contents
+                    reason = physical_input_reason(event.flags, keyboard=keyboard,
+                                                   escape=keyboard and event.vk == 0x1B)
+            return user.CallNextHookEx(None, code, message, data)
+
+        return observe
+
+    keyboard = callback(KeyEvent, True)
+    mouse = callback(MouseEvent, False)
+    module = kernel.GetModuleHandleW(None)
+    hooks = []
+    try:
+        for kind, proc in ((13, keyboard), (14, mouse)):
+            handle = user.SetWindowsHookExW(kind, proc, module, 0)
+            if not handle:
+                raise CheckDenied("physical_input_monitor_unavailable")
+            hooks.append(handle)
+        yield lambda: reason
+    finally:
+        for handle in reversed(hooks):
+            user.UnhookWindowsHookEx(handle)
+
+
+class ExplorerMonitor:
+    def __init__(self, pin, folder, *, initial, identity, location, foregrounds, physical_input, cancelled):
+        self._pin = pin
+        self._folder = folder
+        self._initial = initial
+        self._identity = identity
+        self._location = location
+        self._foregrounds = foregrounds
+        self._physical_input = physical_input
+        self._cancelled = cancelled
+        self._owner = get_ident()
+        self._phase = "preparation"
+        self._details = None
+        self._window_key = None
+        self._folder_key = None
+
+    @property
+    def details(self):
+        return None if self._details is None else dict(self._details)
+
+    def _deny(self, reason):
+        if self._details is None:
+            code = reason if reason in MONITOR_REASONS else "monitor_unavailable"
+            self._details = dict(reason=code, phase=self._phase)
+        return False
+
+    def _poll_events(self):
+        if get_ident() != self._owner:
+            raise CheckDenied("monitor_thread_changed")
+        if self._cancelled():
+            raise CheckDenied("stopped")
+        pending = tuple(self._foregrounds())
+        physical = self._physical_input()
+        if self._cancelled():
+            raise CheckDenied("stopped")
+        if physical:
+            raise CheckDenied(physical)
+        if any(hwnd != self._pin.hwnd for hwnd in pending):
+            raise CheckDenied("foreground_changed")
+
+    def _identity_for_check(self, hwnd):
+        state = self._identity(hwnd)
+        require_pin(state, self._pin, allow_held=self._phase == "running")
+        key = state.process_created, state.thread_id
+        if not all(type(value) is int and value > 0 for value in key):
+            raise CheckDenied("window_unavailable")
+        if self._window_key is None:
+            self._window_key = key
+        elif key != self._window_key:
+            raise CheckDenied("window_identity_changed")
+        return state
+
+    def _check_folder_identity(self):
+        try:
+            path = checked_path(self._folder, bench_exam.ROOT)
+            info = path.stat()
+        except OSError:
+            raise CheckDenied("fixture_changed") from None
+        key = info.st_dev, info.st_ino
+        if not info.st_ino or (self._folder_key is not None and key != self._folder_key):
+            raise CheckDenied("fixture_changed")
+        self._folder_key = key
+
+    def _check(self):
+        if self._details is not None:
+            return False
+        try:
+            self._poll_events()
+            self._check_folder_identity()
+            check_window(self._pin, self._folder, identity=self._identity_for_check, location=self._location,
+                         allow_subfolders=self._phase in ("running", "finish"), allow_held=self._phase == "running")
+            self._check_folder_identity()
+            self._poll_events()
+        except KeyboardInterrupt:
+            return self._deny("stopped")
+        except Exception as error:
+            return self._deny(str(error))
+        return True
+
+    def _admit(self):
+        if not self._check():
+            return False
+        try:
+            self._initial()
+        except CheckDenied as error:
+            return self._deny(str(error))
+        except KeyboardInterrupt:
+            return self._deny("stopped")
+        except Exception:
+            return self._deny("initial_fixture_mismatch")
+        return self._check()
+
+    def before_start(self):
+        if self._phase != "preparation":
+            return False
+        self._phase = "start"
+        if not self._admit():
+            return False
+        self._phase = "running"
+        return True
+
+    async def interrupted(self):
+        if self._details is not None:
+            return True
+        if self._phase != "running":
+            self._deny("monitor_not_started")
+            return True
+        return not self._check()
+
+    def finish(self, reply=None):
+        if self._details is not None:
+            return False
+        if self._phase == "finished":
+            return True
+        if self._phase != "running":
+            return self._deny("monitor_not_started")
+        self._phase = "finish"
+        if not self._check():
+            return False
+        if reply is not None:
+            from .bench_forms import report_interruption
+
+            reason = report_interruption(reply)
+            if reason:
+                return self._deny(reason)
+        self._phase = "finished"
+        return True
+
+
+@contextmanager
+def watch_attempt(series, attempt, archive, pin, *, identity=native_identity, location=shell_location,
+                  foreground_watch=None, input_watch=watch_physical_input, cancelled=lambda: False):
+    series = series.absolute()
+    if series.parent != bench_exam.OUT or not series.name.startswith("series-"):
+        raise CheckDenied("path_outside_exam")
+    series = checked_path(series, bench_exam.ROOT)
+    if foreground_watch is None:
+        from .bench_forms import watch_foreground
+
+        foreground_watch = watch_foreground
+    with ExitStack() as stack:
+        try:
+            foregrounds = stack.enter_context(foreground_watch())
+            physical_input = stack.enter_context(input_watch())
+        except Exception as error:
+            reason = str(error) if str(error) in MONITOR_REASONS else "monitor_unavailable"
+            raise CheckDenied(reason) from None
+        monitor = ExplorerMonitor(pin, series / attempt.relative_folder,
+                                  initial=lambda: check_initial(series, attempt, archive),
+                                  identity=identity, location=location, foregrounds=foregrounds,
+                                  physical_input=physical_input, cancelled=cancelled)
+        monitor._admit()
+        try:
+            yield monitor
+        except KeyboardInterrupt:
+            monitor._deny("stopped")
+            raise
+        except BaseException:
+            monitor._deny("execution_exception")
+            raise
+        finally:
+            if monitor._phase == "running":
+                monitor.finish()
+            elif monitor._phase == "preparation":
+                monitor._deny("monitor_not_started")
 
 
 def verify_artifacts(series, attempt, archive):

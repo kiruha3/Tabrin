@@ -134,12 +134,12 @@ def redact(image, box, regions):
     return image
 
 
-def windows():
+def windows(*, include_minimized=False):
     result = []
 
     @c.WINFUNCTYPE(w.BOOL, w.HWND, w.LPARAM)
     def collect(hwnd, _):
-        if user.IsWindowVisible(hwnd) and not user.IsIconic(hwnd) and not user.GetWindow(hwnd, 4):
+        if user.IsWindowVisible(hwnd) and (include_minimized or not user.IsIconic(hwnd)) and not user.GetWindow(hwnd, 4):
             name = title(hwnd)
             if name and name != "Program Manager" and "Tabrin" not in name:
                 app = process(hwnd)

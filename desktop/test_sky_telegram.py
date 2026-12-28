@@ -8,6 +8,274 @@ from . import sky_controls, sky_direct, sky_pointer, sky_telegram as tg
 from .win_ui import InputSent
 
 
+class MediaNode:
+    def __init__(self, number, name, parent=None, *, label="", role=None):
+        self.runtime = (number,)
+        self.parent = parent
+        self.children = []
+        if parent:
+            parent.children.append(self)
+        self.CurrentClassName = "class " + name
+        self.CurrentName = label
+        self.CurrentControlType = role if role is not None else tg.uia.UIA_PaneControlTypeId
+        self.CurrentNativeWindowHandle = 0
+        self.CurrentProcessId = 88
+        self.CurrentIsOffscreen = False
+        self.CurrentIsEnabled = True
+        self.CurrentIsPassword = False
+        self.CurrentBoundingRectangle = SimpleNamespace(left=150, top=5, right=180, bottom=35)
+        self.dialog = False
+        self.value = SimpleNamespace(CurrentIsReadOnly=False)
+
+    def GetRuntimeId(self):
+        return self.runtime
+
+    def GetCurrentPropertyValue(self, prop):
+        if prop == tg.uia.UIA_IsValuePatternAvailablePropertyId:
+            return True
+        if prop == tg.uia.UIA_IsDialogPropertyId:
+            return self.dialog
+        raise AssertionError("Unexpected UIA property")
+
+    def GetCurrentPattern(self, pattern):
+        if pattern != tg.uia.UIA_ValuePatternId:
+            raise AssertionError("Unexpected UIA pattern")
+        return SimpleNamespace(QueryInterface=lambda _: self.value) if self.value is not None else None
+
+    def FindAll(self, scope, condition):
+        nodes = list(self.children)
+        if scope == tg.uia.TreeScope_Descendants:
+            for node in nodes:
+                nodes.extend(node.children)
+        elif scope != tg.uia.TreeScope_Children:
+            raise AssertionError("Unexpected UIA scope")
+        if condition is not None:
+            prop, name = condition
+            if prop != tg.uia.UIA_ClassNamePropertyId:
+                raise AssertionError("Unexpected UIA filter")
+            nodes = [node for node in nodes if node.CurrentClassName == name]
+        return SimpleNamespace(Length=len(nodes), GetElement=nodes.__getitem__)
+
+
+class TelegramMediaLayerTests(unittest.TestCase):
+    def setUp(self):
+        uia = tg.uia
+        self.root = MediaNode(1, "MainWindow")
+        self.root.CurrentNativeWindowHandle = 55
+        self.window = SimpleNamespace(hwnd=55, pid=88, identity=self.root.runtime, root=self.root,
+                                      info={"app": "Telegram.exe"}, verify=Mock(),
+                                      client_box=lambda: (0, 0, 200, 200))
+        self.shell = MediaNode(13, "Ui::RpWidget", self.root, role=uia.UIA_GroupControlTypeId)
+        host = MediaNode(14, "Ui::RpWidget", self.shell, role=uia.UIA_GroupControlTypeId)
+        self.stack = MediaNode(2, "Ui::LayerStackWidget", host)
+        self.background = MediaNode(15, "Ui::LayerStackWidget::BackgroundWidget", self.stack)
+        self.layer = MediaNode(3, "Info::LayerWidget", self.stack)
+        self.wrap = MediaNode(4, "Info::WrapWidget", self.layer)
+        self.bar = MediaNode(5, "Info::TopBar", self.wrap)
+        self.media = MediaNode(6, "Info::Media::Widget", self.wrap)
+        MediaNode(16, "Ui::FadeShadow", self.wrap, role=uia.UIA_GroupControlTypeId)
+        self.search_wrap = MediaNode(7, "Ui::InputField", self.media, role=uia.UIA_EditControlTypeId)
+        holder = MediaNode(17, "Ui::InputField", self.search_wrap, role=uia.UIA_EditControlTypeId)
+        self.search = MediaNode(8, "Ui::InputField::Inner", holder, label="Поиск", role=uia.UIA_EditControlTypeId)
+        self.search.value = SimpleNamespace(CurrentIsReadOnly=False, CurrentValue="")
+        back_wrap = MediaNode(18, "Ui::FadeWrap<class Ui::IconButton>", self.bar, role=uia.UIA_GroupControlTypeId)
+        close_wrap = MediaNode(19, "Ui::FadeWrap<class Ui::IconButton>", self.bar, role=uia.UIA_GroupControlTypeId)
+        self.back = MediaNode(9, "Ui::IconButton", back_wrap, label="Назад", role=uia.UIA_ButtonControlTypeId)
+        self.close = MediaNode(10, "Ui::IconButton", close_wrap, label="Закрыть панель", role=uia.UIA_ButtonControlTypeId)
+        MediaNode(21, "Ui::FadeWrap<class Ui::FlatLabel>", self.bar, role=uia.UIA_GroupControlTypeId)
+        MediaNode(22, "Ui::FadeWrap<class Ui::RpWidget>", self.bar, role=uia.UIA_GroupControlTypeId)
+        scroll = MediaNode(23, "Ui::ScrollArea", self.media, role=uia.UIA_GroupControlTypeId)
+        viewport = MediaNode(27, "QWidget", scroll, role=uia.UIA_GroupControlTypeId)
+        padding = MediaNode(28, "Ui::PaddingWrap<class Ui::RpWidget>", viewport, role=uia.UIA_GroupControlTypeId)
+        inner = MediaNode(24, "Info::Media::InnerWidget", padding, role=uia.UIA_GroupControlTypeId)
+        MediaNode(25, "Info::Media::ListWidget", inner, label="Синтетическое содержимое",
+                  role=uia.UIA_GroupControlTypeId)
+        MediaNode(26, "Ui::FlatLabel", inner, role=uia.UIA_TextControlTypeId)
+        MediaNode(29, "Ui::FixedHeightWidget", inner, role=uia.UIA_GroupControlTypeId)
+        MediaNode(30, "Ui::PlainShadow", inner, role=uia.UIA_GroupControlTypeId)
+        behind = MediaNode(12, "UnrelatedEditor", self.root, role=uia.UIA_EditControlTypeId)
+        behind.value = SimpleNamespace(CurrentIsReadOnly=False, CurrentValue="Чужой черновик")
+        automation = SimpleNamespace(ElementFromHandle=lambda hwnd: self.root if hwnd == 55 else None,
+                                     CreateTrueCondition=lambda: None,
+                                     CreatePropertyCondition=lambda prop, val: (prop, val),
+                                     RawViewWalker=SimpleNamespace(GetParentElement=lambda node: node.parent))
+        self.enterContext(patch.object(tg, "automation", automation))
+
+    def test_only_the_close_button_is_returned_for_verified_media(self):
+        for names in (("Назад", "Закрыть панель", "Поиск"), ("Back", "Close panel", "Search")):
+            with self.subTest(names=names):
+                self.back.CurrentName, self.close.CurrentName, self.search.CurrentName = names
+                element, result = tg.blocking_media_close(self.window)
+                self.assertIs(element, self.close)
+                self.assertEqual((result.role, result.label, result.public, result.state, result.review),
+                                 ("button", names[1], names[1], "dismiss_layer", False))
+                self.assertEqual(result.rect, (150, 5, 180, 35))
+                self.assertEqual(result.runtime, self.close.runtime)
+                self.assertEqual(len(result.fingerprint), 32)
+
+    def test_fingerprint_binds_the_layer_panel_and_empty_search(self):
+        first = tg.blocking_media_close(self.window)[1]
+        self.assertEqual(first, tg.blocking_media_close(self.window)[1])
+        for node in (self.shell, self.stack, self.background, self.layer, self.wrap, self.bar,
+                     self.media, self.search_wrap, self.search):
+            with self.subTest(node=node.CurrentClassName):
+                with patch.object(node, "runtime", (101,)):
+                    self.assertNotEqual(first.fingerprint, tg.blocking_media_close(self.window)[1].fingerprint)
+
+    def test_no_visible_layer_returns_none(self):
+        self.stack.CurrentIsOffscreen = True
+        self.assertIsNone(tg.blocking_media_close(self.window))
+
+    def test_foreign_or_nested_layer_does_not_expose_close(self):
+        for parent, name in ((self.root, "Ui::LayerStackWidget"), (self.stack, "Ui::BoxLayer"),
+                             (self.wrap, "Ui::BoxContent"), (self.media, "Ui::LayerStackWidget"),
+                             (self.media, "Ui::ConfirmBox"), (self.media, "Info::Media::Widget")):
+            with self.subTest(parent=parent.CurrentClassName, name=name):
+                node = MediaNode(20, name, parent, label="Личные данные")
+                try:
+                    with self.assertRaises(RuntimeError) as raised:
+                        tg.blocking_media_close(self.window)
+                    self.assertNotIn("Личные данные", str(raised.exception))
+                finally:
+                    parent.children.remove(node)
+
+    def test_nonempty_or_unreadable_search_does_not_expose_close(self):
+        for value in (None, SimpleNamespace(CurrentIsReadOnly=True, CurrentValue=""),
+                      SimpleNamespace(CurrentIsReadOnly=False, CurrentValue=None),
+                      SimpleNamespace(CurrentIsReadOnly=False, CurrentValue=" "),
+                      SimpleNamespace(CurrentIsReadOnly=False, CurrentValue="Человек")):
+            with self.subTest(value=value), patch.object(self.search, "value", value):
+                with self.assertRaisesRegex(RuntimeError, "Поле поиска") as raised:
+                    tg.blocking_media_close(self.window)
+                self.assertNotIn("Человек", str(raised.exception))
+
+    def test_extra_editor_or_generic_confirmation_blocks_even_with_empty_search(self):
+        for variant in ("edit", "other_search_wrapper", "custom", "combo", "dialog", "duplicate_runtime"):
+            with self.subTest(variant=variant):
+                role = {"edit": tg.uia.UIA_EditControlTypeId, "other_search_wrapper": tg.uia.UIA_EditControlTypeId,
+                        "custom": tg.uia.UIA_CustomControlTypeId,
+                        "combo": tg.uia.UIA_ComboBoxControlTypeId}.get(variant, tg.uia.UIA_PaneControlTypeId)
+                name = "Ui::InputField" if variant == "other_search_wrapper" else "ExtraControl"
+                node = MediaNode(20, name, self.media, role=role)
+                node.dialog = variant == "dialog"
+                if variant == "duplicate_runtime":
+                    node.runtime = self.search.runtime
+                try:
+                    with self.assertRaises(RuntimeError):
+                        tg.blocking_media_close(self.window)
+                finally:
+                    self.media.children.remove(node)
+
+    def test_wrong_window_and_unusable_close_are_refused(self):
+        for target, attr, value in ((self.root, "CurrentClassName", "class ForeignWindow"),
+                                    (self.root, "CurrentNativeWindowHandle", 97),
+                                    (self.stack, "CurrentProcessId", 97),
+                                    (self.shell, "CurrentClassName", "class ForeignWrapper"),
+                                    (self.close, "CurrentName", "Закрыть"),
+                                    (self.close, "CurrentIsEnabled", False),
+                                    (self.close, "CurrentBoundingRectangle",
+                                     SimpleNamespace(left=220, top=5, right=250, bottom=35))):
+            with self.subTest(attr=attr), patch.object(target, attr, value):
+                with self.assertRaises(RuntimeError):
+                    tg.blocking_media_close(self.window)
+
+    def test_items_exposes_only_media_close_during_recipient_lookup(self):
+        agent = tg.Telegram()
+        agent.terms = ("Вымышленный получатель",)
+        with patch.object(tg, "search_field") as chat_search:
+            found = list(agent.items(self.window))
+        chat_search.assert_not_called()
+        self.assertEqual(found, [tg.blocking_media_close(self.window)])
+
+    def test_items_waits_until_empty_stack_or_background_is_gone(self):
+        agent = tg.Telegram()
+        agent.terms = ("Вымышленный получатель",)
+        ordinary = object()
+        for children in ([], [self.background]):
+            with self.subTest(children=len(children)), patch.object(self.stack, "children", children):
+                with self.assertRaises(tg.MediaTransition):
+                    tg.blocking_media_close(self.window)
+                with patch.object(tg, "search_field") as main_search:
+                    self.assertEqual(list(agent.items(self.window)), [])
+                main_search.assert_not_called()
+        self.stack.CurrentIsOffscreen = True
+        with (patch.object(tg, "search_field", return_value=(None, ordinary, SimpleNamespace(CurrentValue=""))),
+              patch.object(tg, "item", return_value="ordinary")):
+            self.assertEqual(list(agent.items(self.window)), [(ordinary, "ordinary")])
+
+    def test_background_with_foreign_content_is_not_a_transition(self):
+        self.stack.children = [self.background]
+        MediaNode(20, "Ui::BoxLayer", self.background)
+        with self.assertRaises(RuntimeError) as raised:
+            tg.blocking_media_close(self.window)
+        self.assertNotIsInstance(raised.exception, tg.MediaTransition)
+
+    def test_late_custom_editor_or_popup_blocks_previously_recognized_panel(self):
+        for kind in ("custom", "popup"):
+            with self.subTest(kind=kind):
+                self.assertIs(tg.blocking_media_close(self.window)[0], self.close)
+                box = self.window.client_box
+                added = []
+
+                def add_content_after_initial_observation():
+                    if kind == "custom":
+                        node = MediaNode(40, "CustomEditor", self.media, role=tg.uia.UIA_CustomControlTypeId)
+                        node.value = SimpleNamespace(CurrentIsReadOnly=False, CurrentValue="Синтетический черновик")
+                    else:
+                        node = MediaNode(40, "Ui::Popup", self.media, role=tg.uia.UIA_GroupControlTypeId)
+                        MediaNode(41, "Ui::IconButton", node, label="Save", role=tg.uia.UIA_ButtonControlTypeId)
+                    added.append(node)
+                    return box()
+
+                with patch.object(self.window, "client_box", side_effect=add_content_after_initial_observation):
+                    with self.assertRaises(RuntimeError) as raised:
+                        tg.blocking_media_close(self.window)
+                self.assertNotIsInstance(raised.exception, tg.MediaTransition)
+                self.assertNotIn("Синтетический черновик", str(raised.exception))
+                self.assertEqual(len(added), 1)
+                self.media.children.remove(added[0])
+
+    def test_items_waits_when_layer_disappears_during_observation(self):
+        agent = tg.Telegram()
+        agent.terms = ("Вымышленный получатель",)
+        box = self.window.client_box
+
+        def remove_layer_after_initial_observation():
+            self.stack.children = [self.background]
+            return box()
+
+        with (patch.object(self.window, "client_box", side_effect=remove_layer_after_initial_observation),
+              patch.object(tg, "search_field") as main_search):
+            self.assertEqual(list(agent.items(self.window)), [])
+        main_search.assert_not_called()
+
+    def test_items_propagates_unknown_modal_without_reading_controls_behind_it(self):
+        agent = tg.Telegram()
+        agent.terms = ("Вымышленный получатель",)
+        MediaNode(20, "Ui::BoxLayer", self.stack)
+        with patch.object(tg, "search_field") as chat_search, self.assertRaises(RuntimeError):
+            list(agent.items(self.window))
+        chat_search.assert_not_called()
+
+    def test_items_keeps_normal_path_without_layer_or_outside_lookup_state(self):
+        ordinary = object()
+        for terms, contact, current, no_layer in ((("Поиск",), "", False, True),
+                                                  ((), "", False, False),
+                                                  (("Поиск",), "Контакт", False, False),
+                                                  (("Поиск",), "", True, False)):
+            with self.subTest(terms=terms, contact=contact, current=current, no_layer=no_layer):
+                agent = tg.Telegram()
+                agent.terms, agent.contact, agent.use_current = terms, contact, current
+                self.stack.CurrentIsOffscreen = no_layer
+                with (patch.object(tg, "blocking_media_close", wraps=tg.blocking_media_close) as blocker,
+                      patch.object(tg, "search_field", return_value=(None, ordinary, SimpleNamespace(CurrentValue=""))),
+                      patch.object(tg, "chat_title", return_value="Другой чат"),
+                      patch.object(tg, "message_editors", return_value=[]),
+                      patch.object(tg, "item", return_value="ordinary")):
+                    self.assertEqual(list(agent.items(self.window)), [(ordinary, "ordinary")])
+                self.assertEqual(blocker.call_count, int(no_layer))
+
+
 class TelegramObservationTests(unittest.TestCase):
     def setUp(self):
         self.window = SimpleNamespace(hwnd=55, pid=88, root=object(), verify=Mock())

@@ -996,6 +996,7 @@ test('verified final effects show what was observed and old results retain their
         ['appeared',true,'Нужный элемент появился'],
         ['gone',true,'Элемент исчез'],
         ['history',false,'Агент завершил работу'],
+        ['drawing',false,'Агент завершил работу'],
         [undefined,true,'Агент завершил работу'],
     ];
     for (const [effect,verified,title] of effects) {
@@ -1005,6 +1006,43 @@ test('verified final effects show what was observed and old results retain their
         const reply = panel.elements.chat.children.at(-1);
         assert.equal(reply.children[0].textContent,title);
         assert.doesNotMatch(title,/достав/iu);
+    }
+});
+
+test('drawing reports attribute tool navigation and the stroke to their actual executors', async () => {
+    for (const [source,changed,label,details,summary] of [
+        ['dexter',true,'Инструмент · Карандаш','Наведение Dexter 24 мс · ✓ 30 мс','Наведение на инструмент — Dexter'],
+        ['uia',false,'Уже выбран · Карандаш','UIA · ✓ 30 мс','Проверка инструмента — UIA'],
+    ]) {
+        const panel = await setup({onRun:() => ({
+            ...report,scene:'agent',engine:'direct',effect:'drawing',verified:true,
+            steps:[
+                {action:'tool',label:'Карандаш',source,changed,prediction_ms:24,verified:true,ms:30},
+                {action:'draw',label:'Круг',source:'native_stroke',points:64,verified:true,ms:120},
+            ],
+        })});
+        panel.type('Нарисуй круг');
+        await panel.send();
+        const reply = panel.elements.chat.children.at(-1);
+        assert.equal(reply.children[0].textContent,'Рисунок проверен на холсте');
+        assert.deepEqual(reply.children.slice(1,3).map(row => [row.textContent,row.children[0].textContent]),[
+            [label,details],
+            ['Рисование · Круг','Траектория Tabrin · точек 64 · ✓ 120 мс'],
+        ]);
+        assert.equal(reply.children.at(-1).textContent,summary+' · Траектория — Tabrin');
+    }
+});
+
+test('a native drawing report omits the configured pointer mode', async () => {
+    for (const pointer of ['gesture','locate']) {
+        const panel = await setup({onRun:() => ({
+            ...report,scene:'agent',engine:'direct',pointer,effect:'drawing',verified:true,
+            steps:[{action:'draw',label:'Круг',source:'native_stroke',points:64,verified:true,ms:120}],
+        })});
+        panel.type('Нарисуй круг карандашом');
+        await panel.send();
+        const reply = panel.elements.chat.children.at(-1);
+        assert.equal(reply.children.at(-1).textContent,'Траектория — Tabrin');
     }
 });
 
@@ -1026,6 +1064,9 @@ test('effect reporting preserves errors, stopped status and cancellation', async
     const error = 'Не удалось завершить действие';
     const cases = [
         [{...report,ok:false,effect:'unknown',verified:false,error},'Остановлено',error],
+        [{...report,ok:false,effect:'drawing',verified:false,error,
+            steps:[{action:'draw',label:'Круг',source:'native_stroke'}]},'Остановлено',error],
+        [{...report,effect:'drawing',verified:true,error},'Остановлено',error],
         [{...report,effect:'history',verified:true,error_code:'stopped'},'Остановлено','Остановлено'],
         [{...report,ok:false,effect:'unknown',verified:false,error_code:'stopped',error},'Остановлено',error],
         [{cancelled:true,effect:'unknown',verified:false},'Отменено','Действие отменено.'],

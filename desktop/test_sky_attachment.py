@@ -171,7 +171,8 @@ class AgentAttachmentTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_gone_cannot_confirm_a_reset_attachment(self):
         button = ui.Item("button", "Свернуть", (77,), (1,2,21,22), "Свернуть", "", False)
-        self.observe.side_effect = [[self.field], [self.done], [self.done,button], [self.field], [self.field]]
+        self.observe.side_effect = [[self.field], [self.done], [self.done,button], [self.done,button],
+                                    [self.field], [self.field]]
         original = ui.execute
         def perform(*args):
             return {} if args[3].action == "click" else original(*args)
@@ -209,6 +210,50 @@ class AgentAttachmentTests(unittest.IsolatedAsyncioTestCase):
         for hidden in (str(self.task._files[0].path.parent), "INTERNAL", "Другое.txt"):
             self.assertNotIn(hidden, payload)
 
+    async def test_form_function_rechecks_previous_step_without_reopening_picker(self):
+        async def worker(func, *args):
+            return func(*args)
+        normal = AsyncMock()
+        self.observe.side_effect = [[self.field], [self.done], [self.done], [self.done], [self.done]]
+        planner = AsyncMock(side_effect=[json.dumps(self.action), '{"action":"click","id":1}', '{"action":"done"}'])
+        await agent.work(self.task, self.window, self.report, worker, lambda: True, normal, form_complete=planner)
+        self.choose.assert_called_once()
+        normal.assert_not_awaited()
+        self.assertEqual(planner.await_count, 3)
+        self.assertEqual(len(self.report["steps"]), 1)
+        self.assertIn("Файл можно выбрать только", planner.await_args.args[2])
+        for call in planner.await_args_list:
+            self.assertIn(agent.BOUND_FORM_REPAIR, call.args[2])
+            self.assertNotIn(str(self.task._files[0].path.parent), str(call.args[2:4]))
+
+    async def test_form_function_preserves_choice_of_empty_fields(self):
+        fields = [ui.Item("textbox", label, (index,), (1,2,21,22), label, "empty", False)
+                  for index, label in enumerate(("Описание","Заметки"), 2)]
+        self.task.goal = "Впиши «Запись» и приложи Заявление.txt"
+        self.observe.side_effect = [[self.field, *fields]]
+        async def worker(func, *args):
+            return func(*args)
+        normal = AsyncMock(return_value='{"steps":[{"action":"choose_fill","ids":[2,3],"text":"Запись"}]}')
+        planner = AsyncMock()
+        with self.assertRaisesRegex(RuntimeError, "Какое поле"):
+            await agent.work(self.task, self.window, self.report, worker, lambda: True, normal, form_complete=planner)
+        self.addCleanup(agent.pending.pop, self.report["reply_to"], None)
+        planner.assert_not_awaited()
+        normal.assert_awaited_once()
+        self.choose.assert_not_called()
+        self.assertTrue(self.report["choices"])
+
+    async def test_bound_form_requests_only_current_action_and_rereads_before_done(self):
+        await self.work(self.action, dict(action="done"))
+        start, end = [call.args[2:4] for call in self.plan.await_args_list]
+        self.assertEqual([start[1]["limit"], end[1]["limit"]], [1, 1])
+        self.assertNotIn(agent.SYSTEM, start[0])
+        self.assertIn("attach", start[0])
+        self.assertIn("Вложение уже подтверждено", end[0])
+        self.assertNotIn("attach", end[0])
+        self.assertEqual(end[1]["completed"][0]["action"], "attach")
+        self.choose.assert_called_once()
+
     async def test_replan_invalid_click_after_confirmed_replacement_without_second_picker(self):
         self.observe.side_effect = [[self.field], [self.done], [self.done], [self.done], [self.done]]
         await self.work(self.action, dict(action="click", id=1), dict(action="done"))
@@ -231,12 +276,148 @@ class AgentAttachmentTests(unittest.IsolatedAsyncioTestCase):
         self.choose.assert_called_once()
         self.assertFalse(self.report.get("verified"))
 
+    async def test_bound_form_rechecks_repeated_toggle_without_another_input(self):
+        box = ui.Item("checkbox", "Печать", (7,), (50,10,75,35), "Печать", "unchecked", False)
+        checked = replace(box, state="checked")
+        self.task.goal = "Приложи Заявление.txt и отметь Печать"
+        self.observe.side_effect = [[self.field], [self.done], [self.done,box], [self.done,box]] + [
+            [self.done,checked] for _ in range(4)]
+        toggle = dict(action="click", id=2)
+        original = ui.execute
+        def perform(*args):
+            return {} if args[3].action == "click" else original(*args)
+        with patch.object(ui, "execute", side_effect=perform) as execute:
+            await self.work(self.action, toggle, toggle, dict(action="done"))
+        self.assertEqual(self.plan.await_count, 4)
+        self.assertIn("Повтор действия", self.plan.await_args.args[2])
+        self.assertEqual(execute.call_count, 2)
+        self.choose.assert_called_once()
+        self.assertTrue(all(step["verified"] for step in self.report["steps"]))
+
+    async def test_bound_form_does_not_retry_repeated_selection_twice(self):
+        combo = ui.Item("combobox", "Тип", (7,), (50,10,75,35), "Тип", "collapsed", False)
+        selected = replace(combo, fingerprint=ui.fingerprint("Первый"))
+        self.observe.side_effect = [[self.field], [self.done], [self.done,combo], [self.done,combo],
+                                    [self.done,selected], [self.done,selected]]
+        step = dict(action="select", id=2, text="Первый")
+        with patch("desktop.sky_select.select_option", return_value=dict(source="uia_select", changed=True)) as select:
+            with self.assertRaisesRegex(RuntimeError, "Повтор действия"):
+                await self.work(self.action, step, step, step, dict(action="done"))
+        self.assertEqual(self.plan.await_count, 4)
+        select.assert_called_once()
+        self.choose.assert_called_once()
+        self.assertFalse(self.report.get("verified"))
+
+    async def test_repair_cannot_reopen_verified_combobox_by_click(self):
+        combo = ui.Item("combobox", "Тип", (7,), (50,10,75,35), "Тип", "collapsed", False)
+        selected = replace(combo, fingerprint=ui.fingerprint("Первый"))
+        self.observe.side_effect = [[self.field], [self.done], [self.done,combo], [self.done,combo],
+                                    [self.done,selected], [self.done,selected]]
+        step = dict(action="select", id=2, text="Первый")
+        with patch("desktop.sky_select.select_option", return_value=dict(source="uia_select", changed=True)), patch.object(
+                ui, "execute", wraps=ui.execute) as execute:
+            with self.assertRaisesRegex(RuntimeError, "Повтор действия"):
+                await self.work(self.action, step, step, dict(action="click", id=2), dict(action="done"))
+        self.assertEqual(self.plan.await_count, 4)
+        self.assertEqual([call.args[3].action for call in execute.call_args_list], ["attach","select"])
+        self.choose.assert_called_once()
+        self.assertFalse(self.report.get("verified"))
+
     async def test_replan_cannot_continue_if_attachment_reset(self):
         self.observe.side_effect = [[self.field], [self.done], [self.done], [self.field]]
         with self.assertRaisesRegex(RuntimeError, "Значение поля"):
             await self.work(self.action, dict(action="invalid"), dict(action="done"))
         self.choose.assert_called_once()
         self.assertEqual(self.plan.await_count, 2)
+
+    def test_single_form_repair_rejects_mixed_or_repeated_plans(self):
+        single = '{"action":"click","id":1}'
+        wrapped = '{"steps":['+single+']}'
+        self.assertEqual(agent.decode_plan(single, single=True), agent.decode_plan(wrapped))
+        with self.assertRaises(agent.InvalidPlan):
+            agent.parse(single, [self.field], 1)
+        for raw in (single+single, wrapped+wrapped, '{"steps":['+single+','+single+']}',
+                    '{"action":"done","action":"click"}', '{"action":"done","unexpected":true}',
+                    '{"action":"click","id":1,"finish_if":"gone"}', '{"action":"scroll","pixels":5}',
+                    '{"action":"choose_fill","ids":[1,2],"text":"Текст"}', '{"action":"click","id":true}'):
+            with self.subTest(raw=raw), self.assertRaises(agent.InvalidPlan):
+                agent.parse(raw, [self.field], 1, form=True, single=True)
+
+    async def test_repair_uses_single_action_only_after_rejection(self):
+        self.observe.side_effect = [[self.field], [self.field], [self.done], [self.done], [self.done]]
+        async def worker(func, *args):
+            return func(*args)
+        plan = AsyncMock(side_effect=['{}', json.dumps(self.action), '{"steps":[{"action":"done"}]}'])
+        await agent.work(self.task, self.window, self.report, worker, lambda: True, plan)
+        prompts = [call.args[2] for call in plan.await_args_list]
+        self.assertEqual([agent.BOUND_FORM_REPAIR in prompt for prompt in prompts], [False, True, False])
+        self.assertEqual([agent.BOUND_FORM in prompt for prompt in prompts], [True, False, True])
+        self.assertEqual(len(self.report["steps"]), 1)
+        self.choose.assert_called_once()
+
+    async def test_reset_while_model_responds_cannot_reach_the_next_action(self):
+        for repair in (False, True):
+            for role, action, state in (("radio","click","unchecked"), ("checkbox","click","unchecked"),
+                                        ("combobox","select","collapsed"), ("textbox","fill","empty")):
+                with self.subTest(repair=repair, role=role):
+                    target = ui.Item(role, "Поле", (7,), (50,10,75,35), "Поле", state, False)
+                    self.report = dict(calls=[], steps=[])
+                    self.choose.reset_mock()
+                    self.observe.side_effect = [[self.field], [self.done]] + [
+                        [self.done,target] for _ in range(2 if repair else 1)] + [[self.field,target]]
+                    step = dict(action=action, id=2)
+                    if action != "click":
+                        step.update(text="Текст")
+                    actions = [self.action] + ([{}] if repair else []) + [step]
+                    with patch.object(ui, "execute", wraps=ui.execute) as execute:
+                        with self.assertRaisesRegex(RuntimeError, "Значение поля"):
+                            await self.work(*actions)
+                        self.assertEqual([c.args[3].action for c in execute.call_args_list], ["attach"])
+                    self.choose.assert_called_once()
+
+    async def test_changed_bytes_before_first_attachment_prevent_any_input(self):
+        for repair in ("normal", "single", "wrapped"):
+            with self.subTest(repair=repair):
+                path = self.task._files[0].path
+                path.write_bytes(b"ORIGINAL")
+                self.task._files = (Attachment.read(path),)
+                target = ui.Item("radio", "Поле", (7,), (50,10,75,35), "Поле", "unchecked", False)
+                self.observe.side_effect = [[self.field,target], [self.field,target]]
+                async def worker(func, *args):
+                    return func(*args)
+                async def plan(client, task, prompt, context, calls):
+                    if repair != "normal" and agent.BOUND_FORM_REPAIR not in prompt:
+                        return "{}"
+                    path.write_bytes(b"MODIFIED")
+                    action = dict(action="click", id=2)
+                    return json.dumps(action if repair == "single" else dict(steps=[action]))
+                with patch.object(ui, "execute") as execute:
+                    with self.assertRaisesRegex(RuntimeError, "исходный файл"):
+                        await agent.work(self.task, self.window, self.report, worker, lambda: True, plan)
+                    execute.assert_not_called()
+                self.choose.assert_not_called()
+
+    async def test_changed_bytes_after_attachment_block_input_and_completion(self):
+        for action in (dict(action="click", id=2), dict(action="done")):
+            with self.subTest(action=action):
+                path = self.task._files[0].path
+                path.write_bytes(b"ORIGINAL")
+                self.task._files = (Attachment.read(path),)
+                self.report = dict(calls=[], steps=[])
+                self.choose.reset_mock()
+                target = ui.Item("checkbox", "Поле", (7,), (50,10,75,35), "Поле", "unchecked", False)
+                self.observe.side_effect = [[self.field], [self.done], [self.done,target], [self.done,target]]
+                async def worker(func, *args):
+                    return func(*args)
+                async def model(client, task, prompt, context, calls):
+                    if context["completed"]:
+                        path.write_bytes(b"MODIFIED")
+                    return json.dumps(dict(steps=[action if context["completed"] else self.action]))
+                with patch.object(ui, "execute", wraps=ui.execute) as execute:
+                    with self.assertRaisesRegex(RuntimeError, "исходный файл"):
+                        await agent.work(self.task, self.window, self.report, worker, lambda: True, model)
+                    self.assertEqual([c.args[3].action for c in execute.call_args_list], ["attach"])
+                self.choose.assert_called_once()
 
     async def test_clarification_preserves_used_repair_budget(self):
         self.observe.side_effect = [[self.field]] + [[self.done] for _ in range(7)]

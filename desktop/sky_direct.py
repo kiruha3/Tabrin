@@ -169,8 +169,12 @@ async def reveal_control(task, report, observe, execute, context, valid, entries
                       and not e.review and e.runtime not in visited and not is_submit(e.public)]
         if not candidates or report.get("navigation_steps", 0) >= 5:
             break
+        blockers = [e for e in candidates if e.state == "dismiss_layer"]
         direct = [e for e in candidates if e.public.casefold() in purpose]
-        if len(direct) == 1:
+        if blockers:
+            require(len(entries) == 1 and not completed, "Панель изменилась. Проверьте открытое окно")
+            selected = blockers[0]
+        elif len(direct) == 1:
             selected = direct[0]
         else:
             controls = [e.summary(i) for i, e in enumerate(candidates, 1)]
@@ -186,12 +190,17 @@ async def reveal_control(task, report, observe, execute, context, valid, entries
         matches = [e for e in fresh if e.runtime == selected.runtime]
         require(len(matches) == 1 and matches[0] == replace(selected, rect=matches[0].rect),
                 "Переход изменился до нажатия")
+        if selected.state == "dismiss_layer":
+            require(len(fresh) == 1 and selected == matches[0] and not selected.review,
+                    "Панель изменилась. Проверьте открытое окно")
         selected = matches[0]
         entries = fresh
         visited.add(selected.runtime)
         completed.append(selected.public)
         report["navigation_steps"] = report.get("navigation_steps", 0) + 1
         description = f'the {selected.role} "{selected.public}"'
+        if selected.state == "dismiss_layer":
+            description = "the X button to close the open panel"
         if selected.public.casefold() in ("поиск", "search"):
             description = "the magnifying glass search button"
         action = Action(action="click", id=1, target=description)
@@ -200,7 +209,8 @@ async def reveal_control(task, report, observe, execute, context, valid, entries
         try:
             entries = await wait_for_results(
                 observe, valid=valid, context=context, expected_context=caption,
-                ready=lambda fresh: ready(fresh) or tuple((e.runtime, e.role, e.public, e.state) for e in fresh) != before,
+                ready=lambda fresh: bool(fresh) and (
+                    ready(fresh) or tuple((e.runtime, e.role, e.public, e.state) for e in fresh) != before),
                 timeout=2, interval=.08, min_samples=2, stable_for=.12,
                 key=lambda fresh: tuple((e.runtime, e.role, e.public, e.state) for e in fresh),
             )
@@ -266,7 +276,8 @@ async def stream(task, window, report, worker, vision, valid, targets):
     source = ui.adapter(window)
     initial = None
     async for target in targets:
-        structured = source.private or not isinstance(target, str) or is_submit(target)
+        structured = (source.private or not isinstance(target, str) or is_submit(target)
+                      or window.info["app"].lower() == "mspaint.exe")
         if structured:
             remaining = [target] + [item async for item in targets]
         require(valid(), "Задача остановлена")
@@ -287,6 +298,10 @@ async def stream(task, window, report, worker, vision, valid, targets):
 async def run(task, window, report, worker, vision, valid, targets, resume):
     source = resume.source if resume else ui.adapter(window)
     steps = list(resume.continuation.steps if resume else targets)
+    if not source.private and window.info["app"].lower() == "mspaint.exe":
+        from .sky_drawing import verify_plan
+
+        verify_plan(task.goal, steps)
     approved = None
     selected_context = None
     selected_name = ""
@@ -323,7 +338,7 @@ async def run(task, window, report, worker, vision, valid, targets, resume):
         if chosen is None and answer:
             require(answer.isprintable(), "Проверьте текст поиска")
             step = step.model_copy(update=dict(text=answer, variants=[]))
-        if step.text == "@current":
+        if not previous and step.text == "@current":
             current = source.current_name(window)
             require(current, "Не удалось определить открытый объект")
             selected_context = context()
@@ -345,6 +360,10 @@ async def run(task, window, report, worker, vision, valid, targets, resume):
         fields = search_fields(entries)
         require(len(fields) == 1, "Не удалось определить поле поиска")
         field = fields[0]
+        if previous:
+            require(source.search_identity == (field.runtime, field.fingerprint), "Поиск изменился. Выберите получателя заново")
+        expected = field.fingerprint if field.fingerprint in fingerprints else ui.fingerprint(step.text)
+        source.search_identity = (field.runtime, expected)
         if field.fingerprint not in fingerprints:
             require(chosen is None, "Поиск изменился. Выберите получателя заново")
             await execute(Action(action="fill", id=1, target=step.target, text=step.text), field, caption)
@@ -353,8 +372,8 @@ async def run(task, window, report, worker, vision, valid, targets, resume):
 
         async def observe_options():
             entries = await observe()
-            require(any(e.role == "textbox" and e.label == field.label and e.fingerprint in fingerprints
-                        for e in entries), "Содержимое поиска изменилось")
+            require([(e.runtime, e.fingerprint) for e in search_fields(entries)] == [source.search_identity],
+                    "Содержимое поиска изменилось")
             return await worker(options_for, source, window, entries)
 
         started = perf_counter()
@@ -421,6 +440,17 @@ async def run(task, window, report, worker, vision, valid, targets, resume):
             require(not source.private, "Для личного чата укажите поиск, ввод или отправку")
             mark("step")
             report["steps"].append(await worker(perform_target, task, window, vision, step, valid))
+        elif isinstance(step, sky_pointer.DrawingStep):
+            from .sky_drawing import document, draw, drawing_requested, select_pencil
+
+            require(not steps and not resume and len(targets) == 1 and window.info["app"].lower() == "mspaint.exe"
+                    and drawing_requested(task.goal) and not any(s.get("action") != "focus" for s in report["steps"]),
+                    "Для рисунка выберите один холст Paint")
+            original = await worker(document, window)
+            mark("step")
+            report["steps"].append(await worker(select_pencil, window, vision, valid))
+            mark("step")
+            report["steps"].append(await worker(draw, window, step, valid, original))
         elif isinstance(step, sky_pointer.CheckedClick):
             require(not source.private, "Для личного чата укажите поиск, ввод или отправку")
             await checked_click(task, window, report, worker, vision, valid, step)

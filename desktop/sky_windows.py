@@ -1,3 +1,4 @@
+import os
 import re
 from typing import Literal
 
@@ -62,6 +63,45 @@ def choose(route, available, pinned):
     require(choices, "Не нашёл приложение. Откройте его и оставьте окно развёрнутым")
     require(len(choices) == 1, "Есть несколько окон этого приложения. Выберите нужное в настройках")
     return choices[0]
+
+
+LAUNCHERS = {
+    "mspaint.exe": (r"(?:ms\s*)?paint|п[еэа]йнт|паинт|пеинт", r"shell:AppsFolder\Microsoft.Paint_8wekyb3d8bbwe!App"),
+}
+
+
+def requested_launch(goal, pinned):
+    if pinned:
+        return None
+    for app, (name, _) in LAUNCHERS.items():
+        if re.search(rf"^\s*(?:пожалуйста[,\s]+)?(?:открой(?:те)?|запусти(?:те)?|open|launch|start)\s+"
+                     rf"(?:(?:приложение|программу|the)\s+)?(?:{name})\b(?!\.\w|\s+(?:3d|net)\b)", goal, re.I):
+            return app
+    return None
+
+
+def launch_app(app, valid):
+    guard()
+    require(valid(), "Задача остановлена")
+    existing = [i["hwnd"] for i in windows(include_minimized=True) if i["app"].lower() == app]
+    require(len(existing) <= 1, "Есть несколько окон этого приложения. Выберите нужное в настройках")
+    if existing:
+        if user.IsIconic(existing[0]):
+            require(valid(), "Задача остановлена")
+            user.ShowWindowAsync(existing[0], 9)
+    else:
+        require(valid(), "Задача остановлена")
+        try:
+            os.startfile(LAUNCHERS[app][1])
+        except OSError:
+            raise RuntimeError("Не удалось открыть приложение Windows") from None
+
+    def available():
+        guard()
+        require(valid(), "Задача остановлена")
+        return [row for row in inventory("", None) if row[0] == app and (not existing or row[1] == existing[0])]
+
+    return wait_for(available, "Окно приложения не появилось после запуска", 8)
 
 
 def activate(choice, valid, *, allow_focus_fallback=True):

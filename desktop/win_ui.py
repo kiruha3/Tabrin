@@ -383,7 +383,7 @@ class NativeInput:
         field.SetValue(text)
         mark_input()
 
-    def stroke(self, control, points, *, fast=False):
+    def stroke(self, control, points, *, fast=False, valid=None):
         require(
             2 <= len(points) <= 512 and control.hwnd == foreground(),
             "Нет активной области рисования",
@@ -398,22 +398,25 @@ class NativeInput:
         def move(x, y):
             return Input(mouse=Mouse(absolute_axis(x, left, width), absolute_axis(y, top, height), 0, 0xE001))
 
+        require(valid is None or valid(), "Рисование остановлено")
         self._send([move(*points[0])])
         sleep(0.012 if fast else 0.025)
         control.verify(*points[0])
         require(foreground() == control.hwnd, "Окно потеряло фокус")
         require(cursor() == points[0], "Курсор был перемещён. Захват отменён")
+        require(valid is None or valid(), "Рисование остановлено")
         try:
             self._send([Input(mouse=Mouse(flags=2))])
             sleep(0.008 if fast else 0.015)
             for index, (x, y) in enumerate(points[1:]):
                 guard()
+                require(valid is None or valid(), "Рисование остановлено")
                 require(
                     foreground() == control.hwnd
                     and user.GetAncestor(user.WindowFromPoint(w.POINT(x, y)), 2) == control.hwnd,
                     "Рисование прервано из-за смены окна",
                 )
-                if index % 20 == 0:
+                if valid is not None or index % 20 == 0:
                     require(bounds(control.element) == control.rect, "Область рисования сдвинулась")
                 require(cursor() == points[index], "Курсор был перемещён. Рисование прервано")
                 event = move(x, y)
@@ -425,7 +428,8 @@ class NativeInput:
             raise InputSent(str(error)) from error
         finally:
             release = Input(mouse=Mouse(flags=4))
-            require(user.SendInput(1, c.byref(release), c.sizeof(Input)) == 1, "Не удалось отпустить мышь")
+            if user.SendInput(1, c.byref(release), c.sizeof(Input)) != 1:
+                require(user.SendInput(1, c.byref(release), c.sizeof(Input)) == 1, "Не удалось отпустить мышь")
 
     def new_window(self, hwnd):
         require(hwnd == focused_process("notepad.exe"), "Блокнот потерял фокус")

@@ -112,17 +112,19 @@ def connection(provider):
 
 
 async def request(client, provider, path, body=None):
+    from .sky_agent import unique_fields
+
     base, headers = connection(provider)
     try:
         response = await client.request("GET" if body is None else "POST", base + path,
                                         headers=headers, json=body, follow_redirects=False)
         if response.status_code != 200:
             raise RuntimeError(f"Провайдер вернул HTTP {response.status_code}")
-        data = response.json()
+        data = response.json(object_pairs_hook=unique_fields)
         if not isinstance(data, dict):
             raise ValueError()
         return data
-    except (ValueError, httpx.HTTPError):
+    except (ValueError, RecursionError, httpx.HTTPError):
         raise RuntimeError("Провайдер недоступен или вернул некорректный ответ") from None
 
 
@@ -146,10 +148,39 @@ def decode(content, visible, completed, limit):
     return buttons[:limit]
 
 
-async def complete(client, task, prompt, context, calls):
+async def complete_form(client, task, prompt, context, calls):
+    from .sky_agent import form_function
+
+    prompt += "\nПередай предложенное действие в параметре step функции next_step."
+    return await complete(client, task, prompt, context, calls, form=form_function())
+
+
+def form_response(choice, message, name):
+    from .sky_agent import form_arguments
+
+    tools = message.get("tool_calls")
+    if (choice.get("finish_reason") != "tool_calls" or message.get("role") != "assistant"
+            or message.get("content") not in (None, "") or not isinstance(tools, list) or len(tools) != 1):
+        raise ValueError()
+    tool = tools[0]
+    if (not isinstance(tool, dict) or set(tool) != {"id", "type", "function"} or tool["type"] != "function"
+            or not isinstance(tool["id"], str) or not tool["id"].strip()):
+        raise ValueError()
+    fn = tool["function"]
+    if not isinstance(fn, dict) or set(fn) != {"name", "arguments"} or fn["name"] != name:
+        raise ValueError()
+    return form_arguments(fn["arguments"])
+
+
+async def complete(client, task, prompt, context, calls, *, form=None):
     context = json.dumps(context, ensure_ascii=False)
     body = dict(model=task.model, messages=[dict(role="system", content=prompt), dict(role="user", content=context)],
-                stream=False, response_format={"type": "json_object"})
+                stream=False)
+    if form is None:
+        body["response_format"] = {"type": "json_object"}
+    else:
+        body.update(tools=[dict(type="function", function=form)], parallel_tool_calls=False,
+                    tool_choice=dict(type="function", function=dict(name=form["name"])))
     if task.provider == "dream":
         body.update(max_completion_tokens=320, reasoning_effort="low")
     else:
@@ -172,11 +203,28 @@ async def complete(client, task, prompt, context, calls):
             if type(value) is int and value >= 0:
                 call[key] = value
     try:
-        choice = data["choices"][0]
-        if choice.get("finish_reason") not in ("stop", None):
+        choices = data["choices"]
+        if not isinstance(choices, list) or len(choices) != 1:
             raise ValueError()
-        content = choice["message"]["content"]
-    except (AttributeError, KeyError, TypeError, IndexError, ValueError):
+        choice = choices[0]
+        message = choice["message"]
+        index = choice.get("index", 0)
+        conflicts = ("error", "refusal", "function_call", "text", "output", "output_text")
+        if (type(index) is not int or index != 0 or message.get("role", "assistant") != "assistant"
+                or data.get("object", "chat.completion") != "chat.completion"
+                or any("delta" in part for part in (data, choice, message))
+                or any(part.get(key) for part in (data, choice, message) for key in conflicts)
+                or any(part.get(key) for part in (data, choice) for key in ("tool_calls", "content"))
+                or data.get("message") or message.get("message") or choice.get("choices") or message.get("choices")):
+            raise ValueError()
+        if form is not None:
+            return form_response(choice, message, form["name"])
+        if choice.get("finish_reason") not in ("stop", None) or message.get("tool_calls"):
+            raise ValueError()
+        content = message["content"]
+        if not isinstance(content, str) or not content.strip():
+            raise ValueError()
+    except (AttributeError, KeyError, TypeError, IndexError, ValueError, RecursionError):
         raise RuntimeError("Не получен полный ответ модели") from None
     return content
 
@@ -305,13 +353,20 @@ async def plan_pointer(task, apps, report):
 
 
 async def route_window(task, report, worker, chromium, valid, resume=None):
-    from .sky_windows import ROUTER, Route, choose, inventory
+    from .sky_windows import ROUTER, Route, choose, inventory, launch_app, requested_launch
 
     if resume:
         route = Route(action="work", app=resume.window[0])
         return await run_window(task, report, worker, chromium, valid, route, resume.window, resume)
     available = await worker(inventory, task.goal, task.hwnd)
     apps = sorted({item[0] for item in available})
+    requested = requested_launch(task.goal, task.hwnd) if task.scene == "auto" else None
+    if requested and requested not in apps:
+        available.extend(await worker(launch_app, requested, valid))
+        apps = sorted({item[0] for item in available})
+    if requested:
+        apps = [requested]
+        available = [row for row in available if row[0] == requested]
     if task.engine == "direct":
         async with sky_queue.planning(task, apps, report, valid, plan_pointer) as (route, targets, active):
             choice = choose(route, available, task.hwnd)
@@ -375,7 +430,8 @@ async def run_window(task, report, worker, chromium, valid, route, choice, resum
                 await sky_direct.run(task, window, report, worker, vision, valid,
                                      route.targets if not resume else None, resume)
         else:
-            await work(task, window, report, worker, valid, complete, resume, vision)
+            form = complete_form if task.provider == "dream" and task.model == "gpt-6-luna" and task._files else None
+            await work(task, window, report, worker, valid, complete, resume, vision, form_complete=form)
     finally:
         if vision:
             await worker(vision.close)
@@ -602,8 +658,17 @@ async def run(task, worker, chromium, origin, disconnected, resume=None):
 
     async def watch():
         while not job.done() and valid():
-            if user.GetAsyncKeyState(0x1B) & 0x8000 or await disconnected():
-                break
+            try:
+                if user.GetAsyncKeyState(0x1B) & 0x8000 or await disconnected():
+                    stopped.set()
+                    return
+            except asyncio.CancelledError:
+                if not cancelled:
+                    stopped.set()
+                raise
+            except Exception:
+                stopped.set()
+                return
             await asyncio.sleep(.05)
         if not job.done():
             stopped.set()
@@ -639,10 +704,6 @@ async def run(task, worker, chromium, origin, disconnected, resume=None):
             stopped.set()
             job.cancel()
         await asyncio.gather(observer, job, return_exceptions=True)
-    if report.get("error"):
-        report.pop("completed", None)
-    if not report["ok"] and not report.get("completed") and not report.get("clarify") and ("input" in timeline.first or "input_started" in timeline.first):
-        report.update(input_sent=True, verified=False, input_status="unknown", effect="unknown")
     if stopped.is_set():
         from .sky_agent import pending
         for key in ("reply_to", "review"):
@@ -650,7 +711,13 @@ async def run(task, worker, chromium, origin, disconnected, resume=None):
             if value:
                 pending.pop(value if key == "reply_to" else value["token"], None)
         report.pop("clarify", None)
-        report["error_code"] = "stopped"
+        report.pop("choices", None)
+        report.update(ok=False, error_code="stopped", error="Остановлено. Проверьте последнее действие")
+    if report.get("error"):
+        report.pop("completed", None)
+    if not report["ok"] and not report.get("completed") and not report.get("clarify") and (
+            report.get("input_sent") or "input" in timeline.first or "input_started" in timeline.first):
+        report.update(input_sent=True, verified=False, input_status="unknown", effect="unknown")
     report["total_ms"] = elapsed(started)
     report["llm_ms"] = round(sum(call["ms"] for call in report["calls"]), 1)
     tokens = [call["tokens"] for call in report["calls"]]

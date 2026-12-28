@@ -178,6 +178,7 @@ def standard(window, *, remember_text=False):
 class Accessible:
     use_current = False
     terms = ()
+    search_identity = None
     private = False
     field_documents = None
     expected_fields = ()
@@ -374,35 +375,51 @@ def aim_with_access(window, valid, vision, action, selected, direct):
 
     mouse = cursor()
     check_cursor(mouse)
-    captured_at = perf_counter()
-    box, image = window.capture()
     target = action.target or f'the {selected.role} "{selected.label}"'
     if selected.public != selected.label:
         target = f'the search result "{selected.label}"'
     left, top, right, bottom = selected.rect
-    offset_x = offset_y = 0
-    frame = image
-    if direct and not selected.review and selected.role in ("textbox", "option", "button"):
-        offset_x = max(0, left - box[0] - 90)
-        offset_y = max(0, top - box[1] - 80)
-        frame = image.crop((offset_x, offset_y, min(image.width, right - box[0] + 90),
-                            min(image.height, bottom - box[1] + 190)))
-    mark("capture")
-    area = (offset_x, offset_y, *frame.size) if frame is not image else None
-    with window_frames(window, box, valid, captured_at, area) as access:
-        px, py = vision.predict(frame, Step(action="locate", target=target[:200], timeout_ms=8000), valid)
-        require(access is None or access.available(), "Изменились условия захвата окна")
-    point = px + offset_x, py + offset_y
-    x, y = box[0] + point[0], box[1] + point[1]
-    metrics = dict(source="dexter", prediction_ms=vision.dexter.timing["prediction_ms"])
+    cropped = direct and not selected.review and selected.role in ("textbox", "option", "button")
+    margins = ((90, 80, 190), (24, 26, 26)) if cropped else ((0, 0, 0),)
+    metrics = dict(source="dexter", prediction_ms=0)
+    box = access = None
+    for attempt, (horizontal, above, below) in enumerate(margins):
+        if attempt:
+            require(valid() and (access is None or access.available()), "Управление остановлено")
+            require(cursor() == mouse, "Курсор был перемещён. Нажатие отменено")
+            metrics["reaimed"] = True
+        captured_at = perf_counter()
+        current_box, image = window.capture()
+        require(box is None or current_box == box, "Окно переместилось. Нажатие отменено")
+        box = current_box
+        offset_x = offset_y = 0
+        frame = image
+        if cropped:
+            offset_x = max(0, left - box[0] - horizontal)
+            offset_y = max(0, top - box[1] - above)
+            frame = image.crop((offset_x, offset_y, min(image.width, right - box[0] + horizontal),
+                                min(image.height, bottom - box[1] + below)))
+        mark("capture")
+        area = (offset_x, offset_y, *frame.size) if cropped else None
+        with window_frames(window, box, valid, captured_at, area) as access:
+            require(valid(), "Управление остановлено")
+            px, py = vision.predict(frame, Step(action="locate", target=target[:200], timeout_ms=8000), valid)
+            require(access is None or access.available(), "Изменились условия захвата окна")
+        point = px + offset_x, py + offset_y
+        x, y = box[0] + point[0], box[1] + point[1]
+        metrics["prediction_ms"] += vision.dexter.timing["prediction_ms"]
+        if left <= x < right and top <= y < bottom:
+            break
     if not (left <= x < right and top <= y < bottom):
-        require(not direct, "Dexter не попал в выбранный элемент. Ввод отменён")
+        require(not direct, "Dexter не попал в выбранный элемент за две попытки. Ввод отменён"
+                if cropped else "Dexter не попал в выбранный элемент. Ввод отменён")
         metrics["source"] = "uia_fallback"
         x, y = middle(selected.rect)
         point = x-box[0], y-box[1]
     try:
         verify_scene(window, box, image, point, mouse)
-    except TargetChanged:
+    except TargetChanged as error:
+        error.prediction_ms = metrics["prediction_ms"]
         require(cursor() == mouse, "Курсор был перемещён. Нажатие отменено")
         require(access is None or access.available(), "Изменились условия захвата окна")
         raise
@@ -527,7 +544,7 @@ def execute(window, valid, source, action, selected, vision=None, expected_conte
 
         try:
             (x, y), metrics, access = aim_with_access(window, valid, vision, action, selected, direct)
-        except TargetChanged:
+        except TargetChanged as previous:
             if (source.private or selected.review or selected.role != "button" or action.action != "click"
                     or expected_context is None):
                 raise
@@ -540,19 +557,35 @@ def execute(window, valid, source, action, selected, vision=None, expected_conte
             selected = matches[0]
             verify_context()
             (x, y), metrics, access = aim_with_access(window, valid, vision, action, selected, direct)
+            metrics["prediction_ms"] = metrics.get("prediction_ms", 0) + previous.prediction_ms
             metrics["reaimed"] = True
     else:
         (x, y), metrics = middle(selected.rect), dict(source="uia")
-    matches = [e for e, entry in controls(window, valid, source) if entry == selected]
-    require(len(matches) == 1, "Элемент изменился. Ввод отменён")
-    element = matches[0]
-    control = Control.from_element(window.hwnd, element, selected.role)
-    require(control.runtime == selected.runtime and control.rect == selected.rect, "Цель изменилась")
     with NativeInput() as native:
+        current = controls(window, valid, source)
+        if type(source) is Accessible and source.file_target:
+            source.verify_fields([entry for _, entry in current])
+        matches = [e for e, entry in current if entry == selected]
+        require(len(matches) == 1, "Элемент изменился. Ввод отменён")
+        element = matches[0]
+        control = Control.from_element(window.hwnd, element, selected.role)
+        require(control.runtime == selected.runtime and control.rect == selected.rect, "Цель изменилась")
         verify_context()
         if action.action == "click":
             if submit:
                 verify_submit()
+            if selected.role == "option" and source.private:
+                options = [entry for _, entry in current if entry.role == "option"]
+                source.verify_choice(window, selected, options)
+                if source.search_identity is not None:
+                    searches = [(entry.runtime, entry.fingerprint) for _, entry in current
+                                if entry.role == "textbox" and entry.label.casefold() in ("поиск", "search")]
+                    require(searches == [source.search_identity], "Поиск изменился. Выберите получателя заново")
+                verify_context()
+            if selected.state == "dismiss_layer":
+                require([entry for _, entry in controls(window, valid, source)] == [selected],
+                        "Панель изменилась. Закрытие отменено")
+                verify_context()
             native.click(checked_control(control, access), x, y)
             return metrics
         require(action.action == "fill" and selected.role == "textbox" and selected.state in ("empty", "search", "draft"),

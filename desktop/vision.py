@@ -48,7 +48,7 @@ def same_patch(image, current, point, area=None):
 
 
 class TargetChanged(RuntimeError):
-    pass
+    prediction_ms = 0
 
 
 def verify_patch(image, current, point, area=None):

@@ -1,4 +1,6 @@
-from contextlib import redirect_stdout
+import asyncio
+from contextlib import nullcontext, redirect_stdout
+from dataclasses import replace
 from hashlib import sha256
 from io import BytesIO, StringIO
 import json
@@ -144,7 +146,7 @@ class ExplorerExamTests(unittest.TestCase):
     def test_denied_identity_does_not_read_shell_location(self):
         location = Mock()
         folder = self.series / self.pair()[0].relative_folder
-        with self.assertRaisesRegex(audit.CheckDenied, "window_identity_changed"):
+        with self.assertRaisesRegex(audit.CheckDenied, "foreground_changed"):
             audit.check_window(audit.Pin(100, 200), folder,
                                identity=lambda _: audit.WindowState(200, 999, True, False, False),
                                location=location)
@@ -206,6 +208,224 @@ class ExplorerExamTests(unittest.TestCase):
             self.assertEqual(audit.verify_artifacts(self.series, attempt, self.inputs),
                              dict(stable=False, preserved=True, artifact_ok=False))
         self.assertFalse(audit.verify_artifacts(self.series, attempt, self.inputs)["artifact_ok"])
+
+    def monitoring(self, task="W04"):
+        attempt = self.pair(task)[0]
+        folder = self.series / attempt.relative_folder
+        state = dict(window=audit.WindowState(200, 100, True, False, False, process_created=300, thread_id=400),
+                     url=folder.as_uri(), queue=[], cancel=False, input_reason=None, polls_until_cancel=None)
+
+        def foregrounds():
+            events, state["queue"] = tuple(state["queue"]), []
+            if state["polls_until_cancel"] is not None:
+                state["polls_until_cancel"] -= 1
+                if state["polls_until_cancel"] == 0:
+                    state["cancel"] = True
+                    state["polls_until_cancel"] = None
+            return events
+
+        def location(hwnd):
+            self.assertEqual(hwnd, 100)
+            if isinstance(state["url"], Exception):
+                raise state["url"]
+            return state["url"]
+
+        guard = audit.watch_attempt(
+            self.series, attempt, self.inputs, audit.Pin(100, 200), identity=lambda _: state["window"],
+            location=location, cancelled=lambda: state["cancel"], foreground_watch=lambda: nullcontext(foregrounds),
+            input_watch=lambda: nullcontext(lambda: state["input_reason"]),
+        )
+        return guard, state, folder
+
+    def test_monitor_requires_root_at_start_and_allows_fixture_subfolder_during_and_after(self):
+        guard, state, folder = self.monitoring()
+        with guard as monitor:
+            self.assertTrue(monitor.before_start())
+            state["url"] = (folder / "Вход").as_uri()
+            state["window"] = replace(state["window"], held=True)
+            self.assertFalse(asyncio.run(monitor.interrupted()))
+            state["window"] = replace(state["window"], held=False)
+            self.assertTrue(monitor.finish({"ok": True}))
+            self.assertIsNone(monitor.details)
+            self.assertFalse(monitor.before_start())
+        guard, state, folder = self.monitoring()
+        with guard as monitor:
+            state["url"] = (folder / "Вход").as_uri()
+            self.assertFalse(monitor.before_start())
+            self.assertEqual(monitor.details, {"reason": "window_outside_fixture", "phase": "start"})
+
+    def test_monitor_latches_focus_round_trip_before_start_during_run_and_at_finish(self):
+        for phase in ("start", "running", "finish"):
+            with self.subTest(phase=phase):
+                guard, state, _ = self.monitoring()
+                with guard as monitor:
+                    if phase != "start":
+                        self.assertTrue(monitor.before_start())
+                    state["queue"] += [100, 901, 100]
+                    if phase == "start":
+                        self.assertFalse(monitor.before_start())
+                    elif phase == "running":
+                        self.assertTrue(asyncio.run(monitor.interrupted()))
+                    else:
+                        self.assertFalse(monitor.finish())
+                    self.assertTrue(asyncio.run(monitor.interrupted()))
+                    self.assertFalse(monitor.finish({"ok": True}))
+                    self.assertEqual(monitor.details, {"reason": "foreground_changed", "phase": phase})
+                    self.assertNotIn("901", json.dumps(monitor.details))
+
+    def test_cancellation_during_final_foreground_read_latches_before_scoring(self):
+        artifact = dict(stable=True, preserved=True, artifact_ok=True)
+        reply = dict(ok=True)
+        for task in ("W03", "W04"):
+            attempt = self.pair(task)[0]
+            self.assertTrue(audit.score_result(attempt, artifact, reply, 1, interrupted=False)["passed"])
+            for phase, polls in (("start", 4), ("running", 2), ("finish", 2)):
+                with self.subTest(task=task, phase=phase):
+                    guard, state, _ = self.monitoring(task)
+                    with guard as monitor:
+                        if phase != "start":
+                            self.assertTrue(monitor.before_start())
+                        state["polls_until_cancel"] = polls
+                        if phase == "start":
+                            stopped = not monitor.before_start()
+                        elif phase == "running":
+                            stopped = asyncio.run(monitor.interrupted())
+                        else:
+                            stopped = not monitor.finish(reply)
+                        self.assertTrue(state["cancel"])
+                        self.assertTrue(stopped)
+                        self.assertEqual(monitor.details, {"reason": "stopped", "phase": phase})
+                        state["cancel"] = False
+                        self.assertTrue(asyncio.run(monitor.interrupted()))
+                        outcome = audit.score_result(attempt, artifact, reply, 1,
+                                                     interrupted=not monitor.finish(reply))
+                        self.assertTrue(outcome["stopped"])
+                        self.assertFalse(outcome["passed"])
+                        self.assertFalse(outcome["claimed"])
+
+    def test_monitor_drains_events_that_arrive_during_shell_read(self):
+        attempt = self.pair("W04")[0]
+        folder = self.series / attempt.relative_folder
+        state = audit.WindowState(200, 100, True, False, False, process_created=300, thread_id=400)
+        queued = []
+        armed = False
+
+        def foregrounds():
+            result = tuple(queued)
+            queued.clear()
+            return result
+
+        def location(_):
+            if armed:
+                queued.extend([999, 100])
+            return folder.as_uri()
+
+        with audit.watch_attempt(
+            self.series, attempt, self.inputs, audit.Pin(100, 200), identity=lambda _: state,
+            location=location, foreground_watch=lambda: nullcontext(foregrounds),
+            input_watch=lambda: nullcontext(lambda: None),
+        ) as monitor:
+            self.assertTrue(monitor.before_start())
+            armed = True
+            self.assertTrue(asyncio.run(monitor.interrupted()))
+            self.assertEqual(monitor.details["reason"], "foreground_changed")
+
+    def test_monitor_stops_for_takeover_cancel_and_inaccessible_or_replaced_windows(self):
+        checks = (
+            ("input_reason", "user_takeover", "user_takeover"),
+            ("cancel", True, "stopped"),
+            ("window", {"escape": True}, "escape"),
+            ("window", {"available": False}, "desktop_unavailable"),
+            ("window", {"enabled": False}, "window_busy"),
+            ("window", {"pid": 201}, "window_identity_changed"),
+            ("window", {"process_created": 301}, "window_identity_changed"),
+            ("window", {"thread_id": 401}, "window_identity_changed"),
+            ("window", {"process_created": None}, "window_unavailable"),
+            ("url", audit.CheckDenied("window_busy"), "window_busy"),
+        )
+        for field, update, reason in checks:
+            with self.subTest(field=field, reason=reason):
+                guard, state, _ = self.monitoring()
+                with guard as monitor:
+                    self.assertTrue(monitor.before_start())
+                    original = state[field]
+                    state[field] = replace(original, **update) if field == "window" else update
+                    self.assertTrue(asyncio.run(monitor.interrupted()))
+                    state[field] = original
+                    self.assertFalse(monitor.finish())
+                    self.assertEqual(monitor.details, {"reason": reason, "phase": "running"})
+
+    def test_subfolder_links_and_replaced_fixture_are_denied(self):
+        guard, state, folder = self.monitoring()
+        child = folder / "Вход"
+        with guard as monitor:
+            self.assertTrue(monitor.before_start())
+            state["url"] = child.as_uri()
+            original = Path.is_symlink
+            with patch.object(Path, "is_symlink", lambda path: path == child or original(path)):
+                self.assertTrue(asyncio.run(monitor.interrupted()))
+            self.assertEqual(monitor.details["reason"], "reparse_point")
+
+        guard, state, folder = self.monitoring()
+        with guard as monitor:
+            self.assertTrue(monitor.before_start())
+            folder.rename(folder.with_name("W04-original"))
+            folder.mkdir()
+            self.assertFalse(monitor.finish())
+            self.assertEqual(monitor.details["reason"], "fixture_changed")
+
+    def test_monitor_initial_fixture_is_rechecked_before_exposing_admission(self):
+        guard, _, folder = self.monitoring()
+        (folder / "extra.txt").write_bytes(b"synthetic extra input")
+        with guard as monitor:
+            self.assertFalse(monitor.before_start())
+            self.assertEqual(monitor.details, {"reason": "initial_fixture_mismatch", "phase": "preparation"})
+        (folder / "extra.txt").unlink()
+        guard, _, folder = self.monitoring()
+        with guard as monitor:
+            self.assertIsNone(monitor.details)
+            (folder / "extra.txt").write_bytes(b"synthetic extra input")
+            self.assertFalse(monitor.before_start())
+            self.assertEqual(monitor.details, {"reason": "initial_fixture_mismatch", "phase": "start"})
+
+    def test_monitor_hides_untrusted_diagnostics_and_requires_owner_thread(self):
+        guard, state, _ = self.monitoring()
+        with guard as monitor:
+            self.assertTrue(monitor.before_start())
+            state["url"] = audit.CheckDenied("E:/personal/private.txt")
+            self.assertTrue(asyncio.run(monitor.interrupted()))
+            self.assertEqual(monitor.details["reason"], "monitor_unavailable")
+            public = monitor.details
+            public["reason"] = "changed"
+            self.assertEqual(monitor.details["reason"], "monitor_unavailable")
+
+        guard, _, _ = self.monitoring()
+        with guard as monitor:
+            self.assertTrue(monitor.before_start())
+            async def other_thread():
+                return await asyncio.to_thread(lambda: asyncio.run(monitor.interrupted()))
+            self.assertTrue(asyncio.run(other_thread()))
+            self.assertEqual(monitor.details["reason"], "monitor_thread_changed")
+
+    def test_monitor_classifies_reported_takeover_and_rejects_input_held_at_finish(self):
+        guard, _, _ = self.monitoring()
+        with guard as monitor:
+            self.assertTrue(monitor.before_start())
+            self.assertFalse(monitor.finish({"error": "Курсор был перемещён пользователем"}))
+            self.assertEqual(monitor.details, {"reason": "user_takeover", "phase": "finish"})
+        guard, state, _ = self.monitoring()
+        with guard as monitor:
+            self.assertTrue(monitor.before_start())
+            state["window"] = replace(state["window"], held=True)
+            self.assertFalse(monitor.finish())
+            self.assertEqual(monitor.details["reason"], "input_held")
+
+    def test_injected_input_is_distinct_from_physical_mouse_keyboard_and_escape(self):
+        for flags, keyboard in ((0x10, True), (0x12, True), (0x01, False), (0x03, False)):
+            self.assertIsNone(audit.physical_input_reason(flags, keyboard=keyboard))
+        self.assertEqual(audit.physical_input_reason(0x20, keyboard=True), "user_takeover")
+        self.assertEqual(audit.physical_input_reason(0, keyboard=False), "user_takeover")
+        self.assertEqual(audit.physical_input_reason(0, keyboard=True, escape=True), "escape")
 
     def test_scoring_is_independent_and_redacts_report_content(self):
         attempt = self.pair()[0]

@@ -660,7 +660,10 @@ function show(data, reply, interrupted, requestedFps) {
         focus:'Окно активировано',buttons:'Серия пройдена',stream:'Цель нажата',browser:'Браузер открыт',
         slider:'Ползунок · цель достигнута',path:'Дорожка · цель достигнута'
     };
-    const effectTitles = {history:'Сообщение появилось в истории',appeared:'Нужный элемент появился',gone:'Элемент исчез'};
+    const effectTitles = {
+        history:'Сообщение появилось в истории',appeared:'Нужный элемент появился',gone:'Элемент исчез',
+        drawing:'Рисунок проверен на холсте',
+    };
     const finalEffect = !journey && !interrupted && !movingComplete && !data.review && !data.clarify;
     const verifiedEffect = finalEffect && data.ok && data.verified === true && Object.hasOwn(effectTitles, data.effect);
     const unknownEffect = finalEffect && data.effect === 'unknown' && data.verified === false;
@@ -695,32 +698,47 @@ function show(data, reply, interrupted, requestedFps) {
     }
     for (const step of data.steps) {
         const gesture = step.action === 'gesture' || step.source === 'dexter_gesture';
+        const draw = step.action === 'draw';
+        const tool = step.action === 'tool';
         const label = step.action === 'select' ? [step.changed === false ? 'Уже выбрано' : 'Выбор',step.label].filter(Boolean).join(' · ')
+            : draw ? ['Рисование',step.label].filter(Boolean).join(' · ')
+            : tool ? [step.changed === false ? 'Уже выбран' : 'Инструмент',step.label].filter(Boolean).join(' · ')
             : journey ? ['Клик',step.label].filter(Boolean).join(' · ')
             : gesture ? ['Жест',step.label].filter(Boolean).join(' · ')
             : {reuse:'Поиск уже заполнен',launch:'Chromium',focus:'Окно · '+step.label,fill:'Ввод · '+step.label,click:'Нажатие · '+step.label,scroll:'Прокрутка',attach:'Вложение · '+step.label,select:'Выбор · '+step.label}[step.action];
         const row = element('div',label || 'Кнопка «'+step.label+'»',gesture ? 'entry gesture' : 'entry');
         const details = [];
-        if (step.source === 'dexter' || step.source === 'dexter_gesture') {
-            const source = gesture ? 'Жесты Dexter' : 'Dexter';
+        if (draw) {
+            details.push('Траектория Tabrin');
+            if (Number.isFinite(step.points)) details.push('точек '+step.points);
+        } else if (step.source === 'dexter' || step.source === 'dexter_gesture') {
+            const source = tool ? 'Наведение Dexter' : gesture ? 'Жесты Dexter' : 'Dexter';
             details.push(Number.isFinite(step.prediction_ms) ? source+' '+Math.round(step.prediction_ms)+' мс' : source);
         }
-        if (['uia_fallback','uia_select','uia_file','uia_date'].includes(step.source)) details.push('UIA');
+        if ((tool && step.source === 'uia') || ['uia_fallback','uia_select','uia_file','uia_date'].includes(step.source)) details.push('UIA');
         if (Number.isFinite(step.presses)) details.push('Нажатия '+step.presses);
         if (Number.isFinite(step.scroll_ticks)) details.push('Шаги прокрутки '+step.scroll_ticks);
         if (gesture && step.verified === false) details.push(movingComplete ? 'Промах' : 'Без подтверждения');
         if (Number.isFinite(step.ms)) details.push((step.verified ? '✓ ' : '')+Math.round(step.ms)+' мс');
         else if (step.verified) details.push('✓');
-        row.append(element('span',details.join(' · ')));
+        const telemetry = element('span',details.join(' · '));
+        if (draw || tool) telemetry.style.whiteSpace = 'normal';
+        row.append(telemetry);
         reply.append(row);
     }
     const parts = [];
     if (!isGestureBench(data.scene) && data.model) parts.push(data.model);
-    if (data.scene !== 'browser') {
+    const drew = data.steps.some(step => step.action === 'draw');
+    if (drew) {
+        const tools = data.steps.filter(step => step.action === 'tool');
+        if (tools.some(step => step.source === 'dexter')) parts.push('Наведение на инструмент — Dexter');
+        if (tools.some(step => step.source === 'uia')) parts.push('Проверка инструмента — UIA');
+        parts.push('Траектория — Tabrin');
+    } else if (data.scene !== 'browser') {
         const engine = {direct:'Dexter напрямую',dexter:'Dexter + UIA',uia:'Windows UIA'}[data.engine];
         if (engine) parts.push(engine);
     }
-    if (pointerLabels[data.pointer]) parts.push(pointerLabels[data.pointer]);
+    if (!drew && pointerLabels[data.pointer]) parts.push(pointerLabels[data.pointer]);
     if (data.lookup_ms != null) parts.push('Локальный поиск '+Math.round(data.lookup_ms)+' мс');
     if (data.surface) parts.push(data.surface === 'windows' ? 'Мышь Windows' : 'Вкладка стенда');
     if (Number.isInteger(targetCount)) parts.push('Попадания '+score);

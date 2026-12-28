@@ -14,6 +14,8 @@ from . import bench_exam, bench_forms, bench_revision, sky_provider, skydrive
 
 def classify(error):
     for prefix, code in (
+        ("Провайдер вернул HTTP 400", "provider_http_400"),
+        ("Провайдер недоступен", "provider_unavailable"),
         ("Модель вернула некорректный набор", "invalid_schema"),
         ("Неизвестный или повторный элемент", "invalid_id"),
         ("Команда требует отдельного", "mixed_steps"),
@@ -132,25 +134,101 @@ def owned_picker(owner, active, original, *, opening=False):
         return False
 
 
+def form_renderer(window, *, opening=False):
+    from .sky_file_dialog import _class_name, pid, user
+
+    hwnd = window["hwnd"]
+    child = user.GetWindow(hwnd, 5)
+    if (child and user.GetAncestor(child, 1) == hwnd and user.GetAncestor(child, 2) == hwnd
+            and user.GetAncestor(child, 3) == hwnd and user.IsWindowVisible(child)
+            and bool(user.IsWindowEnabled(hwnd)) != opening and _class_name(hwnd) == "Chrome_WidgetWin_1"
+            and _class_name(child) == "Chrome_RenderWidgetHostHWND"
+            and pid(child) == window["pid"]):
+        return child
+    return None
+
+
+def picker_button(owner, dialog):
+    from ctypes import wintypes
+    from .sky_file_dialog import _class_name, pid, user
+
+    user.GetDlgItem.argtypes = (wintypes.HWND, wintypes.INT)
+    user.GetDlgItem.restype = wintypes.HWND
+    button = user.GetDlgItem(dialog, 1)
+    if (button and user.GetWindow(dialog, 4) == owner and user.GetAncestor(dialog, 2) == dialog
+            and user.GetAncestor(button, 2) == dialog and user.GetAncestor(button, 3) == owner
+            and _class_name(dialog) == "#32770" and _class_name(button) == "Button"
+            and pid(dialog) and pid(button) == pid(dialog)):
+        return button, dialog, pid(dialog)
+    return None
+
+
+def picker_closed(owner, picker):
+    from .sky_file_dialog import _class_name, pid, user
+
+    button, dialog, process = picker
+    if user.IsWindowVisible(dialog):
+        return False
+    if not user.IsWindow(dialog):
+        return not user.IsWindow(button)
+    if (user.GetWindow(dialog, 4) != owner or user.GetAncestor(dialog, 3) != owner
+            or _class_name(dialog) != "#32770" or pid(dialog) != process):
+        return False
+    return not user.IsWindow(button) or picker_button(owner, dialog) == picker
+
+
+def form_enabled(hwnd):
+    from .sky_file_dialog import user
+
+    return bool(user.IsWindowEnabled(hwnd))
+
+
 def monitor(window, initial, page, url, existing, foregrounds):
     from .sky_file_dialog import pid, user
 
     hwnd = window["hwnd"]
+    renderer = form_renderer(window)
     lost = False
     pending = None
+    picker = None
+    opening_until = None
+    closing_until = None
+    closing_hidden = False
+    closed = None
+
+    def closing_dialog():
+        nonlocal closing_hidden
+        dialog = picker[1]
+        if not user.IsWindow(dialog):
+            return False
+        if user.IsWindowVisible(dialog):
+            return (not closing_hidden and picker_button(hwnd, dialog) == picker
+                    and owned_picker(hwnd, dialog, existing, opening=False))
+        closing_hidden = True
+        return picker_closed(hwnd, picker)
 
     def valid_target(target, current, allow_dialog):
-        nonlocal pending
+        nonlocal pending, picker, closed
         if target == hwnd:
+            if picker:
+                closed = picker
+            picker = None
             return pending is None
         if not allow_dialog or not target:
             return False
-        if pending and (target != pending[0] or pid(target) != pending[1] or perf_counter() >= pending[2]):
+        if target == renderer:
+            return pending is None and current == hwnd and form_renderer(window) == renderer
+        if closed or pending and (target != pending[0] or pid(target) != pending[1] or perf_counter() >= pending[2]):
             return False
         if not owned_picker(hwnd, target, existing, opening=target == current):
             return False
         if user.IsWindowVisible(target):
             pending = None
+            if target == current:
+                button = picker_button(hwnd, target)
+                if picker and button != picker:
+                    return False
+                picker = button
         elif target != current:
             return False
         elif pending is None:
@@ -158,17 +236,77 @@ def monitor(window, initial, page, url, existing, foregrounds):
         return True
 
     async def interrupted(allow_dialog=True):
-        nonlocal lost
+        nonlocal lost, opening_until, closing_until, closed
         if lost:
             return True
         queued = tuple(foregrounds())
         state = bench_forms.desktop_state(hwnd)
-        lost = (state["pid"] != window["pid"] or state["escaped"] or not state["available"]
-                or not state["window_dpi"] or state["window_dpi"] != initial["window_dpi"]
-                or state["display"] != initial["display"] or page.url != url
-                or (not allow_dialog and state["input_held"])
-                or any(not valid_target(target, state["foreground"], allow_dialog)
-                       for target in (*queued, state["foreground"])))
+        current = state["foreground"]
+        tracked = picker or closed
+        targets = (*queued, current)
+        if opening_until is not None:
+            if (not allow_dialog or perf_counter() >= opening_until or form_enabled(hwnd)
+                    or form_renderer(window, opening=True) != renderer):
+                lost = True
+            elif current == hwnd and not queued and pending is None:
+                targets = ()
+            elif current and current not in (hwnd, renderer) and queued in ((), (current,)):
+                targets = (current,)
+            else:
+                lost = True
+        elif (allow_dialog and renderer and not (picker or pending or closed) and current == hwnd
+              and queued == (renderer, hwnd) and not form_enabled(hwnd)
+              and form_renderer(window, opening=True) == renderer):
+            opening_until = perf_counter() + .5
+            targets = ()
+        elif closing_until is not None:
+            if not allow_dialog or perf_counter() >= closing_until:
+                lost = True
+            elif current == hwnd and queued in ((), (hwnd,)):
+                closed = picker
+                closing_until = None
+            elif current == picker[1] and not queued and closing_dialog():
+                targets = ()
+            else:
+                lost = True
+        elif (allow_dialog and picker and pending is None and queued[:2] == picker[:2]
+              and picker_button(hwnd, picker[1]) == picker):
+            if current == hwnd and queued[2:] in ((), (hwnd,)) and not user.IsWindowVisible(picker[1]):
+                closed = picker
+                targets = (hwnd,)
+            elif current == picker[1] and len(queued) == 2 and closing_dialog():
+                closing_until = perf_counter() + .5
+                targets = ()
+        if lost:
+            reason = "opening_transition" if opening_until is not None else "closing_transition"
+        elif state["pid"] != window["pid"] or state["escaped"] or not state["available"]:
+            reason = "desktop_or_cancel"
+        elif not state["window_dpi"] or state["window_dpi"] != initial["window_dpi"] or state["display"] != initial["display"]:
+            reason = "display"
+        elif page.url != url:
+            reason = "document"
+        elif not allow_dialog and (state["input_held"] or not form_enabled(hwnd)):
+            reason = "observation"
+        elif any(not valid_target(target, current, allow_dialog) for target in targets):
+            reason = "foreground"
+        elif opening_until is not None and targets and pending is None and not picker:
+            reason = "picker_identity"
+        elif closed is not None and not picker_closed(hwnd, closed):
+            reason = "picker_identity"
+        else:
+            if opening_until is not None and targets and pending is None:
+                opening_until = None
+            return False
+        lost = True
+        labels = {hwnd:"form"}
+        if renderer:
+            labels[renderer] = "renderer"
+        if tracked:
+            labels[tracked[0]] = "open"
+            labels[tracked[1]] = "picker"
+        interrupted.details = dict(reason=reason, current=labels.get(current, "other"),
+                                   events=[labels.get(t, "other") for t in queued[:12]], count=len(queued),
+                                   during_execution=allow_dialog)
         return lost
 
     return interrupted
@@ -252,9 +390,12 @@ async def run_one(root, attempt, folder, pw, engine, worker, output):
             else:
                 result = score(observed, reply, elapsed, attempt["limit_seconds"], True, original)
             result.update(version=attempt["version"], variant=variant, screen=initial["display"], geometry=geometry,
+                          interruption=getattr(interrupted, "details", None),
                           engine=task.engine, model=task.model, seconds=round(elapsed,3), hints=0,
                           folder_files=len(inputs), file_binding=engine is skydrive,
                           report=bench_forms.safe_report(reply))
+            if observed is None and not result["interruption"] and not bench_forms.report_interruption(reply):
+                result["interruption"] = dict(reason="observation_changed")
             result["reason"] = ("confirmed" if result["passed"] else "stopped" if result["stopped"]
                                 else "review" if reply.get("review") else "clarification" if reply.get("clarify")
                                 else "incomplete" if not reply.get("error") else classify(reply["error"]))
